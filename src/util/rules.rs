@@ -37,15 +37,12 @@ pub fn parse_rule_line(line: &str) -> Result<Rule, String> {
 }
 
 /// Compiled rules in file order.
-// TODO(task 2): drop once PathFilter uses RuleList.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default)]
 pub struct RuleList {
     /// `(is_inc, pattern)` in order.
     rules: Vec<(bool, Pattern)>,
 }
 
-#[allow(dead_code)]
 impl RuleList {
     pub fn new(rules: &[Rule]) -> RuleList {
         RuleList {

@@ -2549,7 +2549,7 @@ mod guard_tests {
         let mut r: crate::config::SyncRoot =
             toml::from_str("local_path='/s'\nbox_folder_id='1'").unwrap();
         if !include.is_empty() {
-            r.include = include.iter().map(|s| s.to_string()).collect();
+            r.include = Some(include.iter().map(|s| s.to_string()).collect());
         }
         r.exclude = exclude.iter().map(|s| s.to_string()).collect();
         r
@@ -2825,7 +2825,7 @@ mod guard_tests {
 
         let mut sr: crate::config::SyncRoot =
             toml::from_str("local_path='/s'\nbox_folder_id='1'").unwrap();
-        sr.include = vec!["keep/**".into()];
+        sr.include = Some(vec!["keep/**".into()]);
         let filter = super::PathFilter::new(&sr, super::Side::Local);
 
         let engine = offline_engine(mem_pool().await, tokens.path());
@@ -2885,7 +2885,8 @@ mod guard_tests {
             exclude: Vec::new(),
             remote_trash_path: None,
             remote_trash_days: None,
-            include: vec!["*".into()],
+            include: None,
+            rules: None,
             filter_file: None,
         });
         let pool = mem_pool().await;
@@ -2987,7 +2988,8 @@ mod guard_tests {
             exclude: exclude.iter().map(|s| s.to_string()).collect(),
             remote_trash_path: None,
             remote_trash_days: None,
-            include: include.iter().map(|s| s.to_string()).collect(),
+            include: (!include.is_empty()).then(|| include.iter().map(|s| s.to_string()).collect()),
+            rules: None,
             filter_file: None,
         });
         offline_engine_with(pool, tokens, cfg)
@@ -3443,7 +3445,8 @@ mod guard_tests {
             exclude: Vec::new(),
             remote_trash_path: Some(".trash".into()),
             remote_trash_days: None,
-            include: vec!["*".into()],
+            include: None,
+            rules: None,
             filter_file: None,
         });
         let engine = offline_engine_with(pool.clone(), tokens.path(), cfg);

@@ -4,6 +4,8 @@
 
 ### New
 
+- A `[[sync]]` root can list its patterns in order with `rules = ["INC …", "EXC …"]`. The last line that matches a path decides whether it syncs, so a folder can be added back inside an excluded one. `include` and `exclude` still work and select the same paths as before.
+
 ### Changed
 
 ### Fixed

@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
+use crate::util::rules::{Rule, parse_rule_line};
+
 /// Built-in Box app credentials, injected at compile time via environment variables.
 /// Release builds set these via GitHub secrets; dev builds get empty strings.
 const BUILTIN_CLIENT_ID: &str = match option_env!("BOX_CLIENT_ID") {
@@ -134,20 +136,35 @@ pub struct SyncRoot {
     /// Days to keep trashed files before permanent deletion (default: 30).
     /// Only used when `remote_trash_path` is set.
     pub remote_trash_days: Option<u64>,
-    /// Patterns a path must match to be synced (default: everything).
-    #[serde(default = "default_include")]
-    pub include: Vec<String>,
+    /// Older form of `rules`: patterns a path must match to be synced
+    /// (default: everything). Read as INC lines before the `exclude` lines.
+    pub include: Option<Vec<String>>,
+    /// Ordered `INC <pattern>` / `EXC <pattern>` lines; the last matching
+    /// line decides. Default `["INC *"]`.
+    pub rules: Option<Vec<String>>,
     /// Filter file below the sync root with further include/exclude rules.
     pub filter_file: Option<PathBuf>,
-}
-
-fn default_include() -> Vec<String> {
-    vec!["*".to_string()]
 }
 
 impl SyncRoot {
     /// Reject a `filter_file` that is empty, absolute, leaves the sync root or does not end in a file name.
     pub fn validate(&self) -> Result<()> {
+        if let Some(rules) = &self.rules {
+            if self.include.is_some() || !self.exclude.is_empty() {
+                anyhow::bail!(
+                    "sync root {} sets rules together with include or exclude; use only rules",
+                    self.local_path.display()
+                );
+            }
+            for line in rules {
+                if let Err(e) = parse_rule_line(line) {
+                    anyhow::bail!(
+                        "rules entry '{line}' of sync root {}: {e}",
+                        self.local_path.display()
+                    );
+                }
+            }
+        }
         if let Some(f) = &self.filter_file {
             let bad = f.as_os_str().is_empty()
                 || f.is_absolute()
@@ -210,10 +227,32 @@ impl SyncRoot {
         })
     }
 
-    /// Return the effective exclude patterns for local operations,
-    /// including the trash directory if it sits inside the sync tree.
-    pub fn local_excludes(&self) -> Vec<String> {
-        let mut excludes = self.exclude.clone();
+    /// The ordered rules of this root: `rules` when set, otherwise the
+    /// older `include` patterns (default `*`) as INC lines followed by the
+    /// `exclude` patterns as EXC lines, which selects the same paths as
+    /// before. Assumes `validate` passed.
+    pub fn rule_list(&self) -> Vec<Rule> {
+        if let Some(rules) = &self.rules {
+            return rules
+                .iter()
+                .filter_map(|l| parse_rule_line(l).ok())
+                .collect();
+        }
+        let include = self
+            .include
+            .clone()
+            .unwrap_or_else(|| vec!["*".to_string()]);
+        include
+            .into_iter()
+            .map(Rule::Inc)
+            .chain(self.exclude.iter().cloned().map(Rule::Exc))
+            .collect()
+    }
+
+    /// Exclusions on the local side that no rule can override: the trash
+    /// directory when it sits inside the sync tree.
+    pub fn fixed_local_excludes(&self) -> Vec<String> {
+        let mut excludes = Vec::new();
         if let Some(resolved) = self.resolved_remote_trash_path()
             && let Ok(rel) = resolved.strip_prefix(&self.local_path)
         {
@@ -361,9 +400,62 @@ mod tests {
         toml::from_str(&format!("local_path='/s'\nbox_folder_id='1'\n{extra}")).unwrap()
     }
 
+    use crate::util::rules::{Rule, RuleList};
+
     #[test]
-    fn include_defaults_to_everything() {
-        assert_eq!(root("").include, vec!["*".to_string()]);
+    fn rules_key_parses_in_order() {
+        let r = root("rules=['INC *','EXC *.tmp','INC keep.tmp']");
+        assert_eq!(
+            r.rule_list(),
+            vec![
+                Rule::Inc("*".into()),
+                Rule::Exc("*.tmp".into()),
+                Rule::Inc("keep.tmp".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn default_rules_select_everything() {
+        assert_eq!(root("").rule_list(), vec![Rule::Inc("*".into())]);
+    }
+
+    #[test]
+    fn legacy_keys_keep_their_selection() {
+        let r = root("exclude=['*.tmp','Projects/old']\ninclude=['Projects','Docs']");
+        assert_eq!(
+            r.rule_list(),
+            vec![
+                Rule::Inc("Projects".into()),
+                Rule::Inc("Docs".into()),
+                Rule::Exc("*.tmp".into()),
+                Rule::Exc("Projects/old".into())
+            ]
+        );
+        let l = RuleList::new(&r.rule_list());
+        for (p, want) in [
+            ("Projects/a", true),
+            ("Projects/old/a", false),
+            ("Docs/x.tmp", false),
+            ("Other/a", false),
+        ] {
+            assert_eq!(l.selects(p), want, "{p}");
+        }
+    }
+
+    #[test]
+    fn bad_config_rules_are_rejected() {
+        for bad in [
+            "rules=['INCLUDE x']",
+            "rules=['INC']",
+            "rules=['CNF abc']",
+            "rules=['INC *']\ninclude=['*']",
+            "rules=['INC *']\nexclude=['x']",
+        ] {
+            let e = root(bad).validate().unwrap_err().to_string();
+            assert!(e.contains("/s"), "{bad}: {e}");
+        }
+        assert!(root("rules=['INC *','exc *.tmp']").validate().is_ok());
     }
 
     #[test]
@@ -404,7 +496,7 @@ mod tests {
     fn multi_level_trash_path_is_excluded_locally() {
         use crate::util::glob::PatternSet;
         let r = root("remote_trash_path='.trash/sub'");
-        let set = PatternSet::new(&r.local_excludes());
+        let set = PatternSet::new(&r.fixed_local_excludes());
         assert!(set.any_match(".trash/sub"));
         assert!(set.any_match(".trash/sub/x/y.txt"));
         assert!(!set.any_match(".trash/other"));

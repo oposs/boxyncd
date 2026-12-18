@@ -12,7 +12,7 @@ use crate::sync::reconciler::{LocalEntry, RemoteEntry, is_alert_path};
 use crate::util::glob::PatternSet;
 use crate::util::path::LegacyCharset;
 pub use crate::util::rules::Rule;
-use crate::util::rules::parse_rule_line;
+use crate::util::rules::{RuleList, parse_rule_line};
 
 /// How long a report key stays valid for confirmation.
 pub const CONFIRMATION_MAX_AGE_DAYS: i64 = 7;
@@ -49,16 +49,6 @@ impl FilterRules {
             })
             .collect();
         FilterRules { rules }
-    }
-
-    fn patterns(&self, inc: bool) -> Vec<String> {
-        self.rules
-            .iter()
-            .filter_map(|r| match (r, inc) {
-                (Rule::Inc(v), true) | (Rule::Exc(v), false) => Some(v.clone()),
-                _ => None,
-            })
-            .collect()
     }
 }
 
@@ -263,25 +253,24 @@ pub enum Verdict {
 
 #[derive(Debug, Clone)]
 pub struct PathFilter {
-    /// A path must match at least one pattern of every layer.
-    include_layers: Vec<PatternSet>,
-    excludes: PatternSet,
-    /// Excludes from the confirmed filter file.
-    file_excludes: PatternSet,
+    /// Ordered rule lists: the config rules, then the confirmed filter-file
+    /// rules. A path syncs only if every layer selects it.
+    layers: Vec<RuleList>,
+    /// Exclusions no rule can override (local trash folder).
+    fixed_excludes: PatternSet,
     /// Control files (filter file, its report) that never sync.
     control_files: Vec<String>,
 }
 
 impl PathFilter {
     pub fn new(root: &SyncRoot, side: Side) -> PathFilter {
-        let excludes = match side {
-            Side::Local => PatternSet::new(&root.local_excludes()),
-            Side::Remote => PatternSet::new(&root.exclude),
+        let fixed_excludes = match side {
+            Side::Local => PatternSet::new(&root.fixed_local_excludes()),
+            Side::Remote => PatternSet::new(&[]),
         };
         PathFilter {
-            include_layers: vec![PatternSet::new(&root.include)],
-            excludes,
-            file_excludes: PatternSet::new(&[]),
+            layers: vec![RuleList::new(&root.rule_list())],
+            fixed_excludes,
             control_files: root
                 .filter_rel()
                 .into_iter()
@@ -290,12 +279,10 @@ impl PathFilter {
         }
     }
 
-    /// Narrow this filter by confirmed filter-file rules: their INC set is
-    /// a further include layer, their EXC patterns further excludes.
+    /// Narrow this filter by confirmed filter-file rules: they form a
+    /// further ordered layer that must also select a path.
     pub fn with_rules(mut self, rules: &FilterRules) -> PathFilter {
-        self.include_layers
-            .push(PatternSet::new(&rules.patterns(true)));
-        self.file_excludes = PatternSet::new(&rules.patterns(false));
+        self.layers.push(RuleList::new(&rules.rules));
         self
     }
 
@@ -312,21 +299,13 @@ impl PathFilter {
     }
 
     pub fn verdict(&self, path: &str, is_dir: bool) -> Verdict {
-        if self.is_control_file(path)
-            || self.excludes.any_match(path)
-            || self.file_excludes.any_match(path)
-        {
+        if self.is_control_file(path) || self.fixed_excludes.any_match(path) {
             return Verdict::Skip;
         }
-        if self.include_layers.iter().all(|l| l.any_match(path)) {
+        if self.layers.iter().all(|l| l.selects(path)) {
             return Verdict::Sync;
         }
-        if is_dir
-            && self
-                .include_layers
-                .iter()
-                .all(|l| l.any_match(path) || l.any_could_match_below(path))
-        {
+        if is_dir && self.layers.iter().all(|l| l.may_select_below(path)) {
             return Verdict::PassThrough;
         }
         Verdict::Skip
@@ -364,11 +343,7 @@ impl PathFilter {
     /// Folders worth probing remotely to find out whether an include
     /// pattern can match anything; deduplicated and sorted.
     pub fn probe_dirs(&self) -> Vec<String> {
-        let mut dirs: Vec<String> = self
-            .include_layers
-            .iter()
-            .flat_map(|l| l.probe_dirs())
-            .collect();
+        let mut dirs: Vec<String> = self.layers.iter().flat_map(|l| l.probe_dirs()).collect();
         dirs.sort();
         dirs.dedup();
         dirs
@@ -381,7 +356,9 @@ mod tests {
 
     fn root_with(include: &[&str], exclude: &[&str], filter_file: Option<&str>) -> SyncRoot {
         let mut r: SyncRoot = toml::from_str("local_path='/s'\nbox_folder_id='1'").unwrap();
-        r.include = include.iter().map(|s| s.to_string()).collect();
+        if !include.is_empty() {
+            r.include = Some(include.iter().map(|s| s.to_string()).collect());
+        }
         r.exclude = exclude.iter().map(|s| s.to_string()).collect();
         r.filter_file = filter_file.map(Into::into);
         r
@@ -509,6 +486,73 @@ mod tests {
         assert!(!PathFilter::new(&root, Side::Local).allows(".trash/x", false));
         assert!(PathFilter::new(&root, Side::Remote).allows(".trash/x", false));
         assert!(!PathFilter::new(&root, Side::Remote).allows("tmp", true));
+    }
+
+    #[test]
+    fn hole_in_hole_walks_and_keeps_folder() {
+        let rules = parse_filter("EXC **\nINC A\nEXC A/old\nINC A/old/keep").rules;
+        let f = PathFilter::new(&root_with(&["*"], &[], None), Side::Local).with_rules(&rules);
+        assert_eq!(f.verdict("A/old", true), Verdict::PassThrough);
+        assert_eq!(f.verdict("A/old/keep/f", false), Verdict::Sync);
+        assert_eq!(f.verdict("A/old/x", false), Verdict::Skip);
+        let mut l = vec![
+            local("A", true),
+            local("A/old", true),
+            local("A/old/keep", true),
+            local("A/old/keep/f", false),
+        ];
+        let mut r = vec![];
+        f.prune_pass_through(&mut l, &mut r);
+        assert_eq!(lpaths(&l), ["A", "A/old", "A/old/keep", "A/old/keep/f"]);
+    }
+
+    #[test]
+    fn exc_only_selects_nothing() {
+        let root = root_with(&["*"], &[], None);
+        for text in ["", "EXC *.tmp"] {
+            let f = PathFilter::new(&root, Side::Local).with_rules(&parse_filter(text).rules);
+            assert!(!f.allows("a.pdf", false), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn file_cannot_widen_config() {
+        let mut root = root_with(&[], &[], None);
+        root.rules = Some(vec!["INC Projects".into()]);
+        let f = PathFilter::new(&root, Side::Local).with_rules(&parse_filter("INC **").rules);
+        assert!(f.allows("Projects/a", false));
+        assert!(!f.allows("Other/a", false));
+    }
+
+    #[test]
+    fn trash_stays_excluded_against_inc() {
+        let mut root = root_with(&["*"], &[], None);
+        root.remote_trash_path = Some(".trash".into());
+        let rules = parse_filter("INC .trash").rules;
+        assert!(
+            !PathFilter::new(&root, Side::Local)
+                .with_rules(&rules)
+                .allows(".trash/x", false)
+        );
+        assert!(
+            PathFilter::new(&root, Side::Remote)
+                .with_rules(&rules)
+                .allows(".trash/x", false)
+        );
+    }
+
+    #[test]
+    fn config_rules_are_ordered() {
+        let mut root = root_with(&[], &[], None);
+        root.rules = Some(vec![
+            "INC *".into(),
+            "EXC *.tmp".into(),
+            "INC keep.tmp".into(),
+        ]);
+        let f = PathFilter::new(&root, Side::Remote);
+        assert!(f.allows("a.pdf", false));
+        assert!(!f.allows("x.tmp", false));
+        assert!(f.allows("keep.tmp", false));
     }
 
     use chrono::TimeZone;

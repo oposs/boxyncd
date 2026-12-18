@@ -20,8 +20,7 @@ max_concurrent_transfers = 4
 [[sync]]
 local_path = "/home/user/BoxSync"
 box_folder_id = "0"
-include = ["*"]
-exclude = ["*.tmp", ".git", "node_modules"]
+rules = ["INC *", "EXC *.tmp", "EXC .git", "EXC node_modules"]
 remote_trash_path = ".trash"
 remote_trash_days = 30
 ```
@@ -46,28 +45,41 @@ Each `[[sync]]` block maps a local directory to a Box folder:
 
 - `local_path` - Absolute path to local directory
 - `box_folder_id` - Box folder ID (`"0"` for account root)
-- `include` - Glob patterns for the paths to sync (default `["*"]`, everything). A path is synced if it matches an `include` pattern and no `exclude` pattern.
-- `exclude` - Glob patterns for files to ignore
+- `rules` - Ordered list of `"INC <pattern>"` and `"EXC <pattern>"` lines that select the paths to sync (default `["INC *"]`, everything). See "Rules" below.
+- `include`, `exclude` - Older form of `rules`: read as one `INC` line per `include` pattern (default `*`), then one `EXC` line per `exclude` pattern, which selects the same paths as before. A root sets either `rules` or these.
 - `filter_file` - File below `local_path` in which the users of the folder choose what syncs (optional, see below)
 - `remote_trash_path` - Directory for trashed files (optional, see below)
 - `remote_trash_days` - Days to keep trashed files before permanent deletion (default: 30)
 
 You can define multiple sync roots to sync different folder pairs.
 
+### Rules
+
+The lines of `rules` are read from top to bottom, and the last line that matches a path decides: `INC` syncs it, `EXC` does not. A path that no line matches is not synced. Because a line about a folder covers everything in it, a later line can cut a hole into a selected folder, and a line after that can add something back inside the hole:
+
+```toml
+rules = [
+  "EXC **",                     # start from nothing
+  "INC Projects",               # add all projects
+  "EXC Projects/Archive",       # but not the archive
+  "INC Projects/Archive/2026",  # except this year
+]
+```
+
 ### Patterns
 
-`include` and `exclude` patterns are matched against the path relative to the sync folder, with `/` as separator.
+Patterns in `rules`, `include` and `exclude` are matched against the path relative to the sync folder, with `/` as separator.
 
 - A pattern without `/` matches at any depth, like `**/<pattern>`. A pattern with a `/` in it is anchored at the top of the sync folder. A leading `/` anchors too and is not part of the name; a trailing `/` is ignored.
 - `*` and `?` match within one path segment and never cross a `/`.
 - `**` as a whole segment matches zero or more segments.
-- A pattern that matches a folder excludes everything below it.
+- A pattern that matches a folder also matches everything below it.
 - Patterns are case-sensitive: `*.TMP` does not match `a.tmp`.
 - An empty pattern matches nothing.
 
 Examples:
 
-| Pattern | Excludes |
+| Pattern | Matches |
 |---------|----------|
 | `node_modules` | every folder or file named `node_modules`, at any depth |
 | `**/node_modules/**` | the same, written out |
