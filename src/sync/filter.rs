@@ -11,16 +11,11 @@ use crate::config::SyncRoot;
 use crate::sync::reconciler::{LocalEntry, RemoteEntry, is_alert_path};
 use crate::util::glob::PatternSet;
 use crate::util::path::LegacyCharset;
+pub use crate::util::rules::Rule;
+use crate::util::rules::parse_rule_line;
 
 /// How long a report key stays valid for confirmation.
 pub const CONFIRMATION_MAX_AGE_DAYS: i64 = 7;
-
-/// One line of a filter file that selects paths.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Rule {
-    Inc(String),
-    Exc(String),
-}
 
 /// The INC/EXC lines of a filter file, in file order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -119,20 +114,19 @@ pub fn parse_filter(text: &str) -> ParsedFilter {
             Some((k, v)) => (k, v.trim()),
             None => (line, ""),
         };
-        let kw = keyword.to_ascii_uppercase();
-        if !matches!(kw.as_str(), "INC" | "EXC" | "CNF") {
-            err(format!("unknown line: {line}"));
+        if !keyword.eq_ignore_ascii_case("CNF") {
+            match parse_rule_line(line) {
+                Ok(rule) => out.rules.rules.push(rule),
+                Err(message) => err(message),
+            }
             continue;
         }
         if value.is_empty() {
             err(format!("missing value: {line}"));
-            continue;
-        }
-        match kw.as_str() {
-            "INC" => out.rules.rules.push(Rule::Inc(value.replace('\\', "/"))),
-            "EXC" => out.rules.rules.push(Rule::Exc(value.replace('\\', "/"))),
-            _ if out.cnf.is_some() => err("more than one CNF line".into()),
-            _ => out.cnf = Some(value.to_lowercase()),
+        } else if out.cnf.is_some() {
+            err("more than one CNF line".into());
+        } else {
+            out.cnf = Some(value.to_lowercase());
         }
     }
     out
