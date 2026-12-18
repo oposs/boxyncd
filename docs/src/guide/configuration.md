@@ -100,11 +100,13 @@ filter_file = "boxyncd-filter.txt"
 - boxyncd creates the file from a template when it is missing, with the owner and group of the folder it sits in.
 - boxyncd writes a report next to it, named like the filter file with `-report` before the extension (`boxyncd-filter-report.txt`).
 - The root syncs nothing until the users of the folder have confirmed rules with the key from the report. `boxyncd status` shows `filter: WAITING for confirmation` until then.
-- The `include` and `exclude` patterns of `config.toml` are the outer limit. The filter file can only narrow them.
+- The `rules` (or `include` and `exclude`) of `config.toml` are the outer limit. The filter file can only narrow them.
 - The filter file, the report and `00-BOXYNCD-ALERT.txt` never sync.
 - Paths that the filter leaves stop syncing. Nothing is deleted on Box or locally.
 
 Changing `local_path` or `filter_file` of a root drops its confirmed rules, and the root waits for a new confirmation.
+
+After an upgrade from 0.10 or older every filter file must be confirmed again, because its lines are now read in order. Until then the root syncs nothing.
 
 **Warning:** removing `filter_file` from the config makes the root sync by the `config.toml` patterns alone, with no report. The rules the users confirmed are dropped. Everything the patterns allow, including the folders the filter had left out, syncs on the next run.
 

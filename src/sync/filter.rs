@@ -122,10 +122,13 @@ pub fn parse_filter(text: &str) -> ParsedFilter {
     out
 }
 
-/// The confirmation key: first 8 hex digits of SHA-256 over the root's
-/// local path and the normalised rules.
+/// The confirmation key: first 8 hex digits of SHA-256 over a version mark,
+/// the root's local path and the normalised rules. The version mark changed
+/// when the rules began to be read in order, so keys confirmed for the old
+/// reading no longer count.
 pub fn rules_key(local_path: &Path, rules: &FilterRules) -> String {
     let mut h = Sha256::new();
+    h.update(b"rules-v2\n");
     h.update(local_path.display().to_string().as_bytes());
     h.update(b"\n");
     h.update(rules.normalized().as_bytes());
@@ -142,9 +145,12 @@ const HEADER: &str = "\
 # Which files of this shared folder are synced with Box.
 #
 # Lines starting with # are notes and are ignored. The lines that count are:
-#   INC <pattern>   sync only paths that match one of the INC lines
-#   EXC <pattern>   never sync paths that match an EXC line
+#   INC <pattern>   sync the paths that match
+#   EXC <pattern>   do not sync the paths that match
 #   CNF <key>       confirms what the report shows (see below)
+#
+# The INC and EXC lines are read from top to bottom. For each path, the
+# last line that matches it decides. A path no line matches is not synced.
 #
 # Writing patterns:
 #   - A pattern with a / starts at the top of the shared folder:
@@ -170,7 +176,7 @@ const HEADER: &str = "\
 
 pub fn template_text(local_path: &Path) -> String {
     format!(
-        "# boxyncd sync filter for {}\n{HEADER}#\n# Example (remove the # to use it):\n# INC Projects/Alpha\n",
+        "# boxyncd sync filter for {}\n{HEADER}#\n# Example (remove the # to use it):\n# EXC **\n# INC Projects\n# EXC Projects/Archive\n# INC Projects/Archive/2026\n",
         local_path.display()
     )
 }
@@ -556,6 +562,34 @@ mod tests {
     }
 
     use chrono::TimeZone;
+
+    #[test]
+    fn key_has_version_mark() {
+        let rules = parse_filter("INC a").rules;
+        let mut h = Sha256::new();
+        h.update(b"/s\nINC a");
+        let old: String = h.finalize()[..4]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_ne!(rules_key(Path::new("/s"), &rules), old);
+    }
+
+    #[test]
+    fn template_explains_order() {
+        let t = template_text(Path::new("/s"));
+        assert!(t.contains("last line that matches"), "{t}");
+        for l in [
+            "# EXC **",
+            "# INC Projects",
+            "# EXC Projects/Archive",
+            "# INC Projects/Archive/2026",
+        ] {
+            assert!(t.contains(l), "{l}");
+        }
+        let p = parse_filter(&t);
+        assert!(p.rules.rules.is_empty() && p.errors.is_empty());
+    }
 
     #[test]
     fn parses_rules_comments_and_case() {

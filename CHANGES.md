@@ -8,6 +8,9 @@
 
 ### Changed
 
+- After the upgrade every sync folder with a `filter_file` stops syncing, and `boxyncd status` shows `filter: WAITING for confirmation`. A new report is written next to each filter file, and the folder syncs again once the new key from that report is added as the `CNF` line.
+- The `INC` and `EXC` lines of a filter file are now read from top to bottom, and the last line that matches a path decides, so a folder can be added back inside an excluded one. A file with an `EXC` line above an `INC` line may select other paths than before. The template and the report explain the new order.
+
 ### Fixed
 
 ## 0.10.0 - 2026-12-15

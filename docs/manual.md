@@ -98,15 +98,19 @@ Patterns are case-sensitive.
 The filter file holds one rule per line.
 Blank lines and lines starting with `#` are ignored.
 
-- `INC <pattern>`: A path syncs only when it matches an `INC` line.
-- `EXC <pattern>`: A path matching an `EXC` line does not sync.
+- `INC <pattern>`: The paths that match sync.
+- `EXC <pattern>`: The paths that match do not sync.
 - `CNF <key>`: The confirmation key from the report.
+
+The `INC` and `EXC` lines are read from top to bottom; the last line that matches a path decides.
+A path no line matches does not sync.
 
 Ten seconds after the file was saved, **boxyncd** writes a report next to it, named with `-report` before the extension.
 The report shows how much data the rules select and ends with the key.
 The rules take effect once the key from the latest report is added as a `CNF` line; a key older than 7 days is refused.
 Until then the root works with the last confirmed rules, or syncs nothing.
-The filter can only narrow `include` and `exclude`.
+The filter can only narrow the `rules` of the root.
+After an upgrade from 0.10 or older every filter file needs a new confirmation; until then the root syncs nothing.
 A path the rules leave out stops syncing; nothing is deleted.
 
 # EXIT STATUS

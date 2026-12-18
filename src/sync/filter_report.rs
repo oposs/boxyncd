@@ -335,6 +335,10 @@ pub fn render(input: &ReportInput) -> String {
 
     // 4. Rules and errors
     let _ = writeln!(out, "\nRULES AS READ");
+    let _ = writeln!(
+        out,
+        "  Lines are read from top to bottom; the last line that matches a path decides."
+    );
     if input.rules.rules.is_empty() {
         let _ = writeln!(out, "  (no rules)");
     }
@@ -589,6 +593,27 @@ mod tests {
             box_reachable: true,
             ..ReportData::default()
         }
+    }
+
+    #[test]
+    fn render_explains_rule_order() {
+        let rules = FilterRules {
+            rules: vec![Rule::Inc("Projects".into())],
+        };
+        let data = some_data();
+        let text = render(&sample(
+            ReportStatus::NotActive,
+            Some(&data),
+            &rules,
+            &[],
+            Some("k1"),
+        ));
+        assert!(
+            text.contains(
+                "Lines are read from top to bottom; the last line that matches a path decides."
+            ),
+            "{text}"
+        );
     }
 
     #[test]
