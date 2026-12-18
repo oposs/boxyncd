@@ -104,6 +104,14 @@ Blank lines and lines starting with `#` are ignored.
 
 The `INC` and `EXC` lines are read from top to bottom; the last line that matches a path decides.
 A path no line matches does not sync.
+This file syncs `Projects` without `Projects/Archive`, but with `Projects/Archive/2026`:
+
+```
+EXC **
+INC Projects
+EXC Projects/Archive
+INC Projects/Archive/2026
+```
 
 Ten seconds after the file was saved, **boxyncd** writes a report next to it, named with `-report` before the extension.
 The report shows how much data the rules select and ends with the key.

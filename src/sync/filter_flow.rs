@@ -693,6 +693,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn confirmation_with_old_key_is_not_used() {
+        // A 0.10 daemon still running after the migration can store rules
+        // confirmed with a key made without the version mark.
+        let f = Fixture::new(FILTER).await;
+        f.write("a.txt", "a");
+        f.activate("INC a.txt").await;
+        sqlx::query("UPDATE sync_filter_state SET confirmed_key = 'deadbeef'")
+            .execute(&f.engine.pool)
+            .await
+            .unwrap();
+        assert!(matches!(f.local_filter().await, RootFilter::Waiting));
+    }
+
+    #[tokio::test]
     async fn confirm_after_report_activates() {
         let f = Fixture::new(FILTER).await;
         f.write("a.txt", "a");
