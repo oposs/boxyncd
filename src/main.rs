@@ -352,6 +352,7 @@ async fn main() -> Result<()> {
         Command::Auth => unreachable!("handled above"),
         Command::Start => {
             check_inotify_limits();
+            config::log_rule_hints(&cfg);
 
             let pool = db::init_db(db_path).await?;
             cleanup_stale_operations(&pool).await?;

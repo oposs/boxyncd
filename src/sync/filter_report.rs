@@ -201,6 +201,8 @@ pub struct ReportInput<'a> {
     pub stale: bool,
     /// Rules were confirmed at some earlier time, so syncing goes on with them.
     pub has_confirmed: bool,
+    /// The filter file still carries the comments of boxyncd 0.10 or older.
+    pub old_header: bool,
 }
 
 /// Binary units with one decimal, followed by the exact byte count.
@@ -339,6 +341,13 @@ pub fn render(input: &ReportInput) -> String {
         out,
         "  Lines are read from top to bottom; the last line that matches a path decides."
     );
+    if input.old_header {
+        let _ = writeln!(
+            out,
+            "  The comments at the top of the filter file come from boxyncd 0.10 or older\n  \
+             and say that the order of the lines does not matter. That is no longer true."
+        );
+    }
     if input.rules.rules.is_empty() {
         let _ = writeln!(out, "  (no rules)");
     }
@@ -585,6 +594,7 @@ mod tests {
             cnf_was_present: false,
             stale: false,
             has_confirmed: true,
+            old_header: false,
         }
     }
 
@@ -593,6 +603,25 @@ mod tests {
             box_reachable: true,
             ..ReportData::default()
         }
+    }
+
+    #[test]
+    fn render_notes_old_header() {
+        let rules = FilterRules {
+            rules: vec![Rule::Inc("Projects".into())],
+        };
+        let data = some_data();
+        let mut input = sample(
+            ReportStatus::NotActive,
+            Some(&data),
+            &rules,
+            &[],
+            Some("k1"),
+        );
+        assert!(!render(&input).contains("0.10 or older"));
+        input.old_header = true;
+        let text = render(&input);
+        assert!(text.contains("0.10 or older"), "{text}");
     }
 
     #[test]

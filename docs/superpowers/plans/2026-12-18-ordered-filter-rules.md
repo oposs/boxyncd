@@ -24,7 +24,7 @@
 ## Review Focus
 
 1. An existing `config.toml` with `include`/`exclude` selects exactly what it selected before (Task 2, `legacy_keys_keep_their_selection`).
-2. A filter file confirmed under 0.10 keeps its old `CNF` line after the upgrade: the root must be WAITING and a new report with a different key must appear (Task 4, `upgrade_forces_recheck`).
+2. A filter file confirmed under 0.10 keeps its old `CNF` line after the upgrade: the root must be WAITING and a new report with a different key must appear (Task 3, `upgrade_forces_recheck`).
 3. A hole inside a hole: `EXC **`, `INC A`, `EXC A/old`, `INC A/old/keep` must sync `A/old/keep/f` on both sides, and `prune_pass_through` must keep `A/old` (Task 2, `hole_in_hole_walks_and_keeps_folder`).
 4. A filter file with only EXC lines, or none, syncs nothing (Task 2, `exc_only_selects_nothing`).
 5. A malformed config rule (`"INCLUDE x"`, `"INC"`, `"CNF abc"`) stops loading with a message naming the root and the entry (Task 2, `bad_config_rules_are_rejected`).

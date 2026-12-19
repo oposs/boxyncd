@@ -65,6 +65,9 @@ pub struct ParsedFilter {
     /// The confirmation key, lower-cased.
     pub cnf: Option<String>,
     pub errors: Vec<LineError>,
+    /// The comments come from the template of boxyncd 0.10 or older, which
+    /// describes the unordered reading of INC and EXC.
+    pub old_header: bool,
 }
 
 /// Turn the bytes of a filter file into text: BOM stripped, UTF-8 kept,
@@ -88,6 +91,7 @@ pub fn parse_filter(text: &str) -> ParsedFilter {
         rules: FilterRules::default(),
         cnf: None,
         errors: Vec::new(),
+        old_header: text.contains(OLD_HEADER_LINE),
     };
     for (i, raw) in text.split('\n').enumerate() {
         let line = raw.trim();
@@ -140,6 +144,9 @@ pub fn rules_key(local_path: &Path, rules: &FilterRules) -> String {
             s
         })
 }
+
+/// A comment line only the template of boxyncd 0.10 and older carries.
+const OLD_HEADER_LINE: &str = "sync only paths that match one of the INC lines";
 
 const HEADER: &str = "\
 # Which files of this shared folder are synced with Box.
@@ -510,6 +517,45 @@ mod tests {
         let mut r = vec![];
         f.prune_pass_through(&mut l, &mut r);
         assert_eq!(lpaths(&l), ["A", "A/old", "A/old/keep", "A/old/keep/f"]);
+    }
+
+    #[test]
+    fn hole_in_hole_on_remote_side() {
+        let rules = parse_filter("EXC **\nINC A\nEXC A/old\nINC A/old/keep").rules;
+        let f = PathFilter::new(&root_with(&["*"], &[], None), Side::Remote).with_rules(&rules);
+        assert_eq!(f.verdict("A/old", true), Verdict::PassThrough);
+        assert_eq!(f.verdict("A/old/keep/f", false), Verdict::Sync);
+        assert_eq!(f.verdict("A/old/x", false), Verdict::Skip);
+        let mut l = vec![];
+        let mut r = vec![
+            remote("A", true),
+            remote("A/old", true),
+            remote("A/old/keep", true),
+            remote("A/old/keep/f", false),
+        ];
+        f.prune_pass_through(&mut l, &mut r);
+        assert_eq!(rpaths(&r), ["A", "A/old", "A/old/keep", "A/old/keep/f"]);
+    }
+
+    #[test]
+    fn config_rules_starting_with_exc_all_pass_through() {
+        let mut root = root_with(&[], &[], None);
+        root.rules = Some(vec!["EXC **".into(), "INC Projects/Alpha".into()]);
+        for side in [Side::Local, Side::Remote] {
+            let f = PathFilter::new(&root, side);
+            assert_eq!(f.verdict("Projects", true), Verdict::PassThrough);
+            assert_eq!(f.verdict("Projects/Alpha/a", false), Verdict::Sync);
+            assert_eq!(f.verdict("Other", true), Verdict::Skip);
+            assert_eq!(f.verdict("top.txt", false), Verdict::Skip);
+        }
+    }
+
+    #[test]
+    fn parse_filter_notices_old_header() {
+        let old = "# boxyncd sync filter for /s\n#   INC <pattern>   sync only paths that match one of the INC lines\nINC a\n";
+        assert!(parse_filter(old).old_header);
+        assert!(!parse_filter(&template_text(Path::new("/s"))).old_header);
+        assert!(!parse_filter("INC a").old_header);
     }
 
     #[test]

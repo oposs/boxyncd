@@ -249,6 +249,28 @@ impl SyncRoot {
             .collect()
     }
 
+    /// Whether no rule of this root is an INC line, so nothing can sync.
+    pub fn selects_nothing(&self) -> bool {
+        !self.rule_list().iter().any(|r| matches!(r, Rule::Inc(_)))
+    }
+
+    /// For a root that still uses `include`/`exclude`: the `rules` line
+    /// that selects the same paths, to show admins how to move over.
+    pub fn legacy_rules_hint(&self) -> Option<String> {
+        if self.rules.is_some() || (self.include.is_none() && self.exclude.is_empty()) {
+            return None;
+        }
+        let items: Vec<String> = self
+            .rule_list()
+            .iter()
+            .map(|r| match r {
+                Rule::Inc(p) => format!("\"INC {p}\""),
+                Rule::Exc(p) => format!("\"EXC {p}\""),
+            })
+            .collect();
+        Some(format!("rules = [{}]", items.join(", ")))
+    }
+
     /// Exclusions on the local side that no rule can override: the trash
     /// directory when it sits inside the sync tree.
     pub fn fixed_local_excludes(&self) -> Vec<String> {
@@ -265,6 +287,26 @@ impl SyncRoot {
     /// Number of days to keep trashed files (default 30).
     pub fn remote_trash_retention_days(&self) -> u64 {
         self.remote_trash_days.unwrap_or(30)
+    }
+}
+
+/// Log what the daemon should tell admins about the rules of each root at
+/// start: a warning for a root whose rules select nothing, and a hint with
+/// the `rules` form for a root that still uses `include`/`exclude`.
+pub fn log_rule_hints(config: &Config) {
+    for root in &config.sync {
+        if root.selects_nothing() {
+            tracing::warn!(
+                root = %root.local_path.display(),
+                "the rules of this sync root have no INC line, so nothing syncs"
+            );
+        }
+        if let Some(hint) = root.legacy_rules_hint() {
+            tracing::info!(
+                root = %root.local_path.display(),
+                "include and exclude are the older form of rules; this root can use: {hint}"
+            );
+        }
     }
 }
 
@@ -416,6 +458,29 @@ mod tests {
     }
 
     #[test]
+    fn selects_nothing_cases() {
+        assert!(root("rules=[]").selects_nothing());
+        assert!(root("rules=['EXC **']").selects_nothing());
+        assert!(root("include=[]").selects_nothing());
+        assert!(!root("").selects_nothing());
+        assert!(!root("rules=['EXC **','INC a']").selects_nothing());
+    }
+
+    #[test]
+    fn legacy_rules_hint_lists_equivalent_rules() {
+        assert_eq!(
+            root("exclude=['*.tmp']").legacy_rules_hint().as_deref(),
+            Some(r#"rules = ["INC *", "EXC *.tmp"]"#)
+        );
+        assert_eq!(
+            root("include=['a']").legacy_rules_hint().as_deref(),
+            Some(r#"rules = ["INC a"]"#)
+        );
+        assert_eq!(root("rules=['INC *']").legacy_rules_hint(), None);
+        assert_eq!(root("").legacy_rules_hint(), None);
+    }
+
+    #[test]
     fn default_rules_select_everything() {
         assert_eq!(root("").rule_list(), vec![Rule::Inc("*".into())]);
     }
@@ -454,6 +519,14 @@ mod tests {
         ] {
             let e = root(bad).validate().unwrap_err().to_string();
             assert!(e.contains("/s"), "{bad}: {e}");
+        }
+        for (bad, entry) in [
+            ("rules=['INCLUDE x']", "'INCLUDE x'"),
+            ("rules=['INC']", "'INC'"),
+            ("rules=['CNF abc']", "'CNF abc'"),
+        ] {
+            let e = root(bad).validate().unwrap_err().to_string();
+            assert!(e.contains(entry), "{bad}: {e}");
         }
         assert!(root("rules=['INC *','exc *.tmp']").validate().is_ok());
     }

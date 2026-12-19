@@ -258,6 +258,7 @@ impl SyncEngine {
                 rules: FilterRules::default(),
                 cnf: None,
                 errors: vec![e],
+                old_header: false,
             },
         };
         let key = filter::rules_key(&root.local_path, &parsed.rules);
@@ -331,6 +332,7 @@ impl SyncEngine {
                 cnf_was_present: parsed.cnf.is_some(),
                 stale: activation == Activation::Stale,
                 has_confirmed: confirmed_key.is_some(),
+                old_header: parsed.old_header,
             });
             match tokio::fs::write(&report_path, text).await {
                 Ok(()) => adopt_owner(
