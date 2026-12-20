@@ -80,13 +80,14 @@ Each `[[sync]]` block is one sync root.
 
 - `local_path`: Absolute path of the local folder.
 - `box_folder_id`: ID of the Box folder, `"0"` for the root of the account.
-- `include`: Patterns of the paths to sync. Default `["*"]`.
-- `exclude`: Patterns of the paths not to sync.
+- `rules`: Ordered list of `"INC <pattern>"` and `"EXC <pattern>"` lines. Default `["INC *"]`.
+- `include`, `exclude`: Older form of `rules`, read as one `INC` line per `include` pattern (default `*`) followed by one `EXC` line per `exclude` pattern. A root sets either `rules` or these.
 - `filter_file`: Relative path of a file below `local_path` in which the users of the folder choose what syncs.
 - `remote_trash_path`: Folder that receives local copies of files deleted on Box, instead of deleting them. Absolute or relative to `local_path`.
 - `remote_trash_days`: Days a file stays in `remote_trash_path`. Default 30.
 
-A path syncs when it matches an `include` pattern and no `exclude` pattern.
+The lines of `rules` are read from top to bottom; the last line that matches a path decides whether it syncs.
+A path no line matches does not sync.
 A pattern without `/` matches at any depth; a pattern with `/` is anchored at the top of `local_path`.
 `*` and `?` match within one path segment, `**` as a whole segment matches any number of segments.
 A pattern that matches a folder covers everything in it.
@@ -97,15 +98,27 @@ Patterns are case-sensitive.
 The filter file holds one rule per line.
 Blank lines and lines starting with `#` are ignored.
 
-- `INC <pattern>`: A path syncs only when it matches an `INC` line.
-- `EXC <pattern>`: A path matching an `EXC` line does not sync.
+- `INC <pattern>`: The paths that match sync.
+- `EXC <pattern>`: The paths that match do not sync.
 - `CNF <key>`: The confirmation key from the report.
+
+The `INC` and `EXC` lines are read from top to bottom; the last line that matches a path decides.
+A path no line matches does not sync.
+This file syncs `Projects` without `Projects/Archive`, but with `Projects/Archive/2026`:
+
+```
+EXC **
+INC Projects
+EXC Projects/Archive
+INC Projects/Archive/2026
+```
 
 Ten seconds after the file was saved, **boxyncd** writes a report next to it, named with `-report` before the extension.
 The report shows how much data the rules select and ends with the key.
 The rules take effect once the key from the latest report is added as a `CNF` line; a key older than 7 days is refused.
 Until then the root works with the last confirmed rules, or syncs nothing.
-The filter can only narrow `include` and `exclude`.
+The filter can only narrow the `rules` of the root.
+After an upgrade from 0.10 or older every filter file needs a new confirmation; until then the root syncs nothing.
 A path the rules leave out stops syncing; nothing is deleted.
 
 # EXIT STATUS
@@ -132,7 +145,7 @@ A configuration with one sync root:
 [[sync]]
 local_path = "/home/user/BoxSync"
 box_folder_id = "0"
-exclude = ["*.tmp", ".git", "node_modules"]
+rules = ["INC *", "EXC *.tmp", "EXC .git", "EXC node_modules"]
 ```
 
 First start:

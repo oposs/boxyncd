@@ -39,10 +39,10 @@ max_concurrent_transfers = 4
 [[sync]]
 local_path = "/home/user/BoxSync"
 box_folder_id = "0"
-exclude = ["*.tmp", ".git", "node_modules"]
-# Paths to sync; a path must match one of these and none of the excludes.
-# Default: everything.
-# include = ["*"]
+# Which paths sync. The lines are read from top to bottom and the last line
+# that matches a path decides; a path no line matches does not sync.
+# Default: ["INC *"] (everything). The older keys include/exclude still work.
+rules = ["INC *", "EXC *.tmp", "EXC .git", "EXC node_modules"]
 # A file below local_path in which the users of the folder list what syncs.
 # boxyncd creates it and writes a report next to it. The root syncs nothing
 # until the key from the report is added to the file as a CNF line.

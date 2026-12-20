@@ -11,16 +11,11 @@ use crate::config::SyncRoot;
 use crate::sync::reconciler::{LocalEntry, RemoteEntry, is_alert_path};
 use crate::util::glob::PatternSet;
 use crate::util::path::LegacyCharset;
+pub use crate::util::rules::Rule;
+use crate::util::rules::{RuleList, parse_rule_line};
 
 /// How long a report key stays valid for confirmation.
 pub const CONFIRMATION_MAX_AGE_DAYS: i64 = 7;
-
-/// One line of a filter file that selects paths.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Rule {
-    Inc(String),
-    Exc(String),
-}
 
 /// The INC/EXC lines of a filter file, in file order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -55,16 +50,6 @@ impl FilterRules {
             .collect();
         FilterRules { rules }
     }
-
-    fn patterns(&self, inc: bool) -> Vec<String> {
-        self.rules
-            .iter()
-            .filter_map(|r| match (r, inc) {
-                (Rule::Inc(v), true) | (Rule::Exc(v), false) => Some(v.clone()),
-                _ => None,
-            })
-            .collect()
-    }
 }
 
 /// A problem on one line of a filter file (1-based).
@@ -80,6 +65,9 @@ pub struct ParsedFilter {
     /// The confirmation key, lower-cased.
     pub cnf: Option<String>,
     pub errors: Vec<LineError>,
+    /// The comments come from the template of boxyncd 0.10 or older, which
+    /// describes the unordered reading of INC and EXC.
+    pub old_header: bool,
 }
 
 /// Turn the bytes of a filter file into text: BOM stripped, UTF-8 kept,
@@ -103,6 +91,7 @@ pub fn parse_filter(text: &str) -> ParsedFilter {
         rules: FilterRules::default(),
         cnf: None,
         errors: Vec::new(),
+        old_header: text.contains(OLD_HEADER_LINE),
     };
     for (i, raw) in text.split('\n').enumerate() {
         let line = raw.trim();
@@ -119,29 +108,31 @@ pub fn parse_filter(text: &str) -> ParsedFilter {
             Some((k, v)) => (k, v.trim()),
             None => (line, ""),
         };
-        let kw = keyword.to_ascii_uppercase();
-        if !matches!(kw.as_str(), "INC" | "EXC" | "CNF") {
-            err(format!("unknown line: {line}"));
+        if !keyword.eq_ignore_ascii_case("CNF") {
+            match parse_rule_line(line) {
+                Ok(rule) => out.rules.rules.push(rule),
+                Err(message) => err(message),
+            }
             continue;
         }
         if value.is_empty() {
             err(format!("missing value: {line}"));
-            continue;
-        }
-        match kw.as_str() {
-            "INC" => out.rules.rules.push(Rule::Inc(value.replace('\\', "/"))),
-            "EXC" => out.rules.rules.push(Rule::Exc(value.replace('\\', "/"))),
-            _ if out.cnf.is_some() => err("more than one CNF line".into()),
-            _ => out.cnf = Some(value.to_lowercase()),
+        } else if out.cnf.is_some() {
+            err("more than one CNF line".into());
+        } else {
+            out.cnf = Some(value.to_lowercase());
         }
     }
     out
 }
 
-/// The confirmation key: first 8 hex digits of SHA-256 over the root's
-/// local path and the normalised rules.
+/// The confirmation key: first 8 hex digits of SHA-256 over a version mark,
+/// the root's local path and the normalised rules. The version mark changed
+/// when the rules began to be read in order, so keys confirmed for the old
+/// reading no longer count.
 pub fn rules_key(local_path: &Path, rules: &FilterRules) -> String {
     let mut h = Sha256::new();
+    h.update(b"rules-v2\n");
     h.update(local_path.display().to_string().as_bytes());
     h.update(b"\n");
     h.update(rules.normalized().as_bytes());
@@ -154,13 +145,19 @@ pub fn rules_key(local_path: &Path, rules: &FilterRules) -> String {
         })
 }
 
+/// A comment line only the template of boxyncd 0.10 and older carries.
+const OLD_HEADER_LINE: &str = "sync only paths that match one of the INC lines";
+
 const HEADER: &str = "\
 # Which files of this shared folder are synced with Box.
 #
 # Lines starting with # are notes and are ignored. The lines that count are:
-#   INC <pattern>   sync only paths that match one of the INC lines
-#   EXC <pattern>   never sync paths that match an EXC line
+#   INC <pattern>   sync the paths that match
+#   EXC <pattern>   do not sync the paths that match
 #   CNF <key>       confirms what the report shows (see below)
+#
+# The INC and EXC lines are read from top to bottom. For each path, the
+# last line that matches it decides. A path no line matches is not synced.
 #
 # Writing patterns:
 #   - A pattern with a / starts at the top of the shared folder:
@@ -186,7 +183,7 @@ const HEADER: &str = "\
 
 pub fn template_text(local_path: &Path) -> String {
     format!(
-        "# boxyncd sync filter for {}\n{HEADER}#\n# Example (remove the # to use it):\n# INC Projects/Alpha\n",
+        "# boxyncd sync filter for {}\n{HEADER}#\n# Example (remove the # to use it):\n# EXC **\n# INC Projects\n# EXC Projects/Archive\n# INC Projects/Archive/2026\n",
         local_path.display()
     )
 }
@@ -269,25 +266,24 @@ pub enum Verdict {
 
 #[derive(Debug, Clone)]
 pub struct PathFilter {
-    /// A path must match at least one pattern of every layer.
-    include_layers: Vec<PatternSet>,
-    excludes: PatternSet,
-    /// Excludes from the confirmed filter file.
-    file_excludes: PatternSet,
+    /// Ordered rule lists: the config rules, then the confirmed filter-file
+    /// rules. A path syncs only if every layer selects it.
+    layers: Vec<RuleList>,
+    /// Exclusions no rule can override (local trash folder).
+    fixed_excludes: PatternSet,
     /// Control files (filter file, its report) that never sync.
     control_files: Vec<String>,
 }
 
 impl PathFilter {
     pub fn new(root: &SyncRoot, side: Side) -> PathFilter {
-        let excludes = match side {
-            Side::Local => PatternSet::new(&root.local_excludes()),
-            Side::Remote => PatternSet::new(&root.exclude),
+        let fixed_excludes = match side {
+            Side::Local => PatternSet::new(&root.fixed_local_excludes()),
+            Side::Remote => PatternSet::new(&[]),
         };
         PathFilter {
-            include_layers: vec![PatternSet::new(&root.include)],
-            excludes,
-            file_excludes: PatternSet::new(&[]),
+            layers: vec![RuleList::new(&root.rule_list())],
+            fixed_excludes,
             control_files: root
                 .filter_rel()
                 .into_iter()
@@ -296,12 +292,10 @@ impl PathFilter {
         }
     }
 
-    /// Narrow this filter by confirmed filter-file rules: their INC set is
-    /// a further include layer, their EXC patterns further excludes.
+    /// Narrow this filter by confirmed filter-file rules: they form a
+    /// further ordered layer that must also select a path.
     pub fn with_rules(mut self, rules: &FilterRules) -> PathFilter {
-        self.include_layers
-            .push(PatternSet::new(&rules.patterns(true)));
-        self.file_excludes = PatternSet::new(&rules.patterns(false));
+        self.layers.push(RuleList::new(&rules.rules));
         self
     }
 
@@ -318,21 +312,13 @@ impl PathFilter {
     }
 
     pub fn verdict(&self, path: &str, is_dir: bool) -> Verdict {
-        if self.is_control_file(path)
-            || self.excludes.any_match(path)
-            || self.file_excludes.any_match(path)
-        {
+        if self.is_control_file(path) || self.fixed_excludes.any_match(path) {
             return Verdict::Skip;
         }
-        if self.include_layers.iter().all(|l| l.any_match(path)) {
+        if self.layers.iter().all(|l| l.selects(path)) {
             return Verdict::Sync;
         }
-        if is_dir
-            && self
-                .include_layers
-                .iter()
-                .all(|l| l.any_match(path) || l.any_could_match_below(path))
-        {
+        if is_dir && self.layers.iter().all(|l| l.may_select_below(path)) {
             return Verdict::PassThrough;
         }
         Verdict::Skip
@@ -370,11 +356,7 @@ impl PathFilter {
     /// Folders worth probing remotely to find out whether an include
     /// pattern can match anything; deduplicated and sorted.
     pub fn probe_dirs(&self) -> Vec<String> {
-        let mut dirs: Vec<String> = self
-            .include_layers
-            .iter()
-            .flat_map(|l| l.probe_dirs())
-            .collect();
+        let mut dirs: Vec<String> = self.layers.iter().flat_map(|l| l.probe_dirs()).collect();
         dirs.sort();
         dirs.dedup();
         dirs
@@ -387,7 +369,9 @@ mod tests {
 
     fn root_with(include: &[&str], exclude: &[&str], filter_file: Option<&str>) -> SyncRoot {
         let mut r: SyncRoot = toml::from_str("local_path='/s'\nbox_folder_id='1'").unwrap();
-        r.include = include.iter().map(|s| s.to_string()).collect();
+        if !include.is_empty() {
+            r.include = Some(include.iter().map(|s| s.to_string()).collect());
+        }
         r.exclude = exclude.iter().map(|s| s.to_string()).collect();
         r.filter_file = filter_file.map(Into::into);
         r
@@ -517,7 +501,141 @@ mod tests {
         assert!(!PathFilter::new(&root, Side::Remote).allows("tmp", true));
     }
 
+    #[test]
+    fn hole_in_hole_walks_and_keeps_folder() {
+        let rules = parse_filter("EXC **\nINC A\nEXC A/old\nINC A/old/keep").rules;
+        let f = PathFilter::new(&root_with(&["*"], &[], None), Side::Local).with_rules(&rules);
+        assert_eq!(f.verdict("A/old", true), Verdict::PassThrough);
+        assert_eq!(f.verdict("A/old/keep/f", false), Verdict::Sync);
+        assert_eq!(f.verdict("A/old/x", false), Verdict::Skip);
+        let mut l = vec![
+            local("A", true),
+            local("A/old", true),
+            local("A/old/keep", true),
+            local("A/old/keep/f", false),
+        ];
+        let mut r = vec![];
+        f.prune_pass_through(&mut l, &mut r);
+        assert_eq!(lpaths(&l), ["A", "A/old", "A/old/keep", "A/old/keep/f"]);
+    }
+
+    #[test]
+    fn hole_in_hole_on_remote_side() {
+        let rules = parse_filter("EXC **\nINC A\nEXC A/old\nINC A/old/keep").rules;
+        let f = PathFilter::new(&root_with(&["*"], &[], None), Side::Remote).with_rules(&rules);
+        assert_eq!(f.verdict("A/old", true), Verdict::PassThrough);
+        assert_eq!(f.verdict("A/old/keep/f", false), Verdict::Sync);
+        assert_eq!(f.verdict("A/old/x", false), Verdict::Skip);
+        let mut l = vec![];
+        let mut r = vec![
+            remote("A", true),
+            remote("A/old", true),
+            remote("A/old/keep", true),
+            remote("A/old/keep/f", false),
+        ];
+        f.prune_pass_through(&mut l, &mut r);
+        assert_eq!(rpaths(&r), ["A", "A/old", "A/old/keep", "A/old/keep/f"]);
+    }
+
+    #[test]
+    fn config_rules_starting_with_exc_all_pass_through() {
+        let mut root = root_with(&[], &[], None);
+        root.rules = Some(vec!["EXC **".into(), "INC Projects/Alpha".into()]);
+        for side in [Side::Local, Side::Remote] {
+            let f = PathFilter::new(&root, side);
+            assert_eq!(f.verdict("Projects", true), Verdict::PassThrough);
+            assert_eq!(f.verdict("Projects/Alpha/a", false), Verdict::Sync);
+            assert_eq!(f.verdict("Other", true), Verdict::Skip);
+            assert_eq!(f.verdict("top.txt", false), Verdict::Skip);
+        }
+    }
+
+    #[test]
+    fn parse_filter_notices_old_header() {
+        let old = "# boxyncd sync filter for /s\n#   INC <pattern>   sync only paths that match one of the INC lines\nINC a\n";
+        assert!(parse_filter(old).old_header);
+        assert!(!parse_filter(&template_text(Path::new("/s"))).old_header);
+        assert!(!parse_filter("INC a").old_header);
+    }
+
+    #[test]
+    fn exc_only_selects_nothing() {
+        let root = root_with(&["*"], &[], None);
+        for text in ["", "EXC *.tmp"] {
+            let f = PathFilter::new(&root, Side::Local).with_rules(&parse_filter(text).rules);
+            assert!(!f.allows("a.pdf", false), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn file_cannot_widen_config() {
+        let mut root = root_with(&[], &[], None);
+        root.rules = Some(vec!["INC Projects".into()]);
+        let f = PathFilter::new(&root, Side::Local).with_rules(&parse_filter("INC **").rules);
+        assert!(f.allows("Projects/a", false));
+        assert!(!f.allows("Other/a", false));
+    }
+
+    #[test]
+    fn trash_stays_excluded_against_inc() {
+        let mut root = root_with(&["*"], &[], None);
+        root.remote_trash_path = Some(".trash".into());
+        let rules = parse_filter("INC .trash").rules;
+        assert!(
+            !PathFilter::new(&root, Side::Local)
+                .with_rules(&rules)
+                .allows(".trash/x", false)
+        );
+        assert!(
+            PathFilter::new(&root, Side::Remote)
+                .with_rules(&rules)
+                .allows(".trash/x", false)
+        );
+    }
+
+    #[test]
+    fn config_rules_are_ordered() {
+        let mut root = root_with(&[], &[], None);
+        root.rules = Some(vec![
+            "INC *".into(),
+            "EXC *.tmp".into(),
+            "INC keep.tmp".into(),
+        ]);
+        let f = PathFilter::new(&root, Side::Remote);
+        assert!(f.allows("a.pdf", false));
+        assert!(!f.allows("x.tmp", false));
+        assert!(f.allows("keep.tmp", false));
+    }
+
     use chrono::TimeZone;
+
+    #[test]
+    fn key_has_version_mark() {
+        let rules = parse_filter("INC a").rules;
+        let mut h = Sha256::new();
+        h.update(b"/s\nINC a");
+        let old: String = h.finalize()[..4]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_ne!(rules_key(Path::new("/s"), &rules), old);
+    }
+
+    #[test]
+    fn template_explains_order() {
+        let t = template_text(Path::new("/s"));
+        assert!(t.contains("last line that matches"), "{t}");
+        for l in [
+            "# EXC **",
+            "# INC Projects",
+            "# EXC Projects/Archive",
+            "# INC Projects/Archive/2026",
+        ] {
+            assert!(t.contains(l), "{l}");
+        }
+        let p = parse_filter(&t);
+        assert!(p.rules.rules.is_empty() && p.errors.is_empty());
+    }
 
     #[test]
     fn parses_rules_comments_and_case() {

@@ -120,11 +120,17 @@ impl SyncEngine {
                 st.local_path == root.local_path.display().to_string()
                     && st.filter_file == filter_file
             })
-            .and_then(|st| st.confirmed_rules);
+            .and_then(|st| {
+                let rules = filter::FilterRules::from_normalized(st.confirmed_rules.as_deref()?);
+                // Rules confirmed with a key of another version (a 0.10
+                // daemon still running after the migration) were checked
+                // under the unordered reading and must not apply.
+                (st.confirmed_key.as_deref()
+                    == Some(filter::rules_key(&root.local_path, &rules).as_str()))
+                .then_some(rules)
+            });
         Ok(match confirmed {
-            Some(rules) => {
-                RootFilter::Ready(filter.with_rules(&filter::FilterRules::from_normalized(&rules)))
-            }
+            Some(rules) => RootFilter::Ready(filter.with_rules(&rules)),
             None => RootFilter::Waiting,
         })
     }
@@ -2549,7 +2555,7 @@ mod guard_tests {
         let mut r: crate::config::SyncRoot =
             toml::from_str("local_path='/s'\nbox_folder_id='1'").unwrap();
         if !include.is_empty() {
-            r.include = include.iter().map(|s| s.to_string()).collect();
+            r.include = Some(include.iter().map(|s| s.to_string()).collect());
         }
         r.exclude = exclude.iter().map(|s| s.to_string()).collect();
         r
@@ -2825,7 +2831,7 @@ mod guard_tests {
 
         let mut sr: crate::config::SyncRoot =
             toml::from_str("local_path='/s'\nbox_folder_id='1'").unwrap();
-        sr.include = vec!["keep/**".into()];
+        sr.include = Some(vec!["keep/**".into()]);
         let filter = super::PathFilter::new(&sr, super::Side::Local);
 
         let engine = offline_engine(mem_pool().await, tokens.path());
@@ -2885,7 +2891,8 @@ mod guard_tests {
             exclude: Vec::new(),
             remote_trash_path: None,
             remote_trash_days: None,
-            include: vec!["*".into()],
+            include: None,
+            rules: None,
             filter_file: None,
         });
         let pool = mem_pool().await;
@@ -2987,7 +2994,8 @@ mod guard_tests {
             exclude: exclude.iter().map(|s| s.to_string()).collect(),
             remote_trash_path: None,
             remote_trash_days: None,
-            include: include.iter().map(|s| s.to_string()).collect(),
+            include: (!include.is_empty()).then(|| include.iter().map(|s| s.to_string()).collect()),
+            rules: None,
             filter_file: None,
         });
         offline_engine_with(pool, tokens, cfg)
@@ -3443,7 +3451,8 @@ mod guard_tests {
             exclude: Vec::new(),
             remote_trash_path: Some(".trash".into()),
             remote_trash_days: None,
-            include: vec!["*".into()],
+            include: None,
+            rules: None,
             filter_file: None,
         });
         let engine = offline_engine_with(pool.clone(), tokens.path(), cfg);
@@ -3551,7 +3560,9 @@ mod guard_tests {
         state::bind_filter_state(pool, 0, &lp, filter_file)
             .await
             .unwrap();
-        state::confirm_filter(pool, 0, "INC *", "key", "2026-12-14T00:00:00Z")
+        let key =
+            super::filter::rules_key(root, &super::filter::FilterRules::from_normalized("INC *"));
+        state::confirm_filter(pool, 0, "INC *", &key, "2026-12-14T00:00:00Z")
             .await
             .unwrap();
     }
@@ -3832,12 +3843,16 @@ mod guard_tests {
         let engine =
             offline_engine_with(pool.clone(), tokens.path(), filter_root_config(root.path()));
         let lp = root.path().display().to_string();
+        let key_a = super::filter::rules_key(
+            root.path(),
+            &super::filter::FilterRules::from_normalized("INC a/**"),
+        );
 
         // Confirmed for another filter file: still waiting.
         state::bind_filter_state(&pool, 0, &lp, "other.txt")
             .await
             .unwrap();
-        state::confirm_filter(&pool, 0, "INC a/**", "key", "2026-12-14T00:00:00Z")
+        state::confirm_filter(&pool, 0, "INC a/**", &key_a, "2026-12-14T00:00:00Z")
             .await
             .unwrap();
         assert!(matches!(
@@ -3849,7 +3864,7 @@ mod guard_tests {
         state::bind_filter_state(&pool, 0, &lp, "sync-filter.txt")
             .await
             .unwrap();
-        state::confirm_filter(&pool, 0, "INC a/**", "key", "2026-12-14T00:00:00Z")
+        state::confirm_filter(&pool, 0, "INC a/**", &key_a, "2026-12-14T00:00:00Z")
             .await
             .unwrap();
         match engine.root_filter(0, super::Side::Local).await.unwrap() {

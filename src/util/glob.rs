@@ -151,14 +151,6 @@ impl PatternSet {
     pub fn any_match(&self, path: &str) -> bool {
         self.patterns.iter().any(|p| p.matches(path))
     }
-
-    pub fn any_could_match_below(&self, dir: &str) -> bool {
-        self.patterns.iter().any(|p| p.could_match_below(dir))
-    }
-
-    pub fn probe_dirs(&self) -> Vec<String> {
-        self.patterns.iter().map(|p| p.probe_dir()).collect()
-    }
 }
 
 #[cfg(test)]

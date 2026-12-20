@@ -130,9 +130,18 @@ EXC */old/**
 CNF 7f3a9c21
 ```
 
-- `INC <pattern>`: A path syncs only if it matches an `INC` line. Without any `INC` line nothing syncs.
-- `EXC <pattern>`: A path matching an `EXC` line does not sync.
+- `INC <pattern>`: The paths that match sync.
+- `EXC <pattern>`: The paths that match do not sync.
 - `CNF <key>`: The key from the report. One line at most.
+
+The `INC` and `EXC` lines are read from top to bottom, and the last line that matches a path decides. A path that no line matches does not sync, so without any `INC` line nothing syncs. A later line can cut a hole into a folder an earlier line selected, and a line after that can add something back inside the hole:
+
+```
+EXC **
+INC Projects
+EXC Projects/Archive
+INC Projects/Archive/2026
+```
 
 A pattern follows the rules in [Patterns](configuration.md#patterns), including that it is case-sensitive, and a pattern that matches a folder covers everything in it. Backslashes are read as `/`. Any other line is an error and is listed in the report with its line number. The file may use Windows line ends, a UTF-8 byte order mark, or Latin-1 text (read as `general.legacy_filename_charset`). UTF-16 is refused.
 

@@ -258,6 +258,7 @@ impl SyncEngine {
                 rules: FilterRules::default(),
                 cnf: None,
                 errors: vec![e],
+                old_header: false,
             },
         };
         let key = filter::rules_key(&root.local_path, &parsed.rules);
@@ -331,6 +332,7 @@ impl SyncEngine {
                 cnf_was_present: parsed.cnf.is_some(),
                 stale: activation == Activation::Stale,
                 has_confirmed: confirmed_key.is_some(),
+                old_header: parsed.old_header,
             });
             match tokio::fs::write(&report_path, text).await {
                 Ok(()) => adopt_owner(
@@ -662,6 +664,48 @@ mod tests {
         f.engine.prepare_filters().await.unwrap();
         assert!(!f.process().await);
         assert!(!f.root.path().exists());
+    }
+
+    #[tokio::test]
+    async fn upgrade_forces_recheck() {
+        let f = Fixture::new(FILTER).await;
+        f.write("a.txt", "a");
+        f.activate("INC a.txt").await;
+        sqlx::raw_sql(include_str!(
+            "../../migrations/20261218000000_recheck_sync_filters.sql"
+        ))
+        .execute(&f.engine.pool)
+        .await
+        .unwrap();
+        // A file confirmed under 0.10 holds a key made without the version mark.
+        let mut h = sha2::Sha256::new();
+        sha2::Digest::update(&mut h, format!("{}\nINC a.txt", f.root.path().display()));
+        let old_key: String = sha2::Digest::finalize(h)[..4]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        f.write(FILTER, &format!("INC a.txt\nCNF {old_key}\n"));
+        assert!(!f.process().await);
+        assert!(matches!(f.local_filter().await, RootFilter::Waiting));
+        let report = f.report();
+        assert!(report.starts_with("STATUS: NOT ACTIVE"), "{report}");
+        let new_key = f.state().await.unwrap().reported_key.unwrap();
+        assert_ne!(new_key, old_key);
+        assert!(report.contains(&format!("CNF {new_key}")), "{report}");
+    }
+
+    #[tokio::test]
+    async fn confirmation_with_old_key_is_not_used() {
+        // A 0.10 daemon still running after the migration can store rules
+        // confirmed with a key made without the version mark.
+        let f = Fixture::new(FILTER).await;
+        f.write("a.txt", "a");
+        f.activate("INC a.txt").await;
+        sqlx::query("UPDATE sync_filter_state SET confirmed_key = 'deadbeef'")
+            .execute(&f.engine.pool)
+            .await
+            .unwrap();
+        assert!(matches!(f.local_filter().await, RootFilter::Waiting));
     }
 
     #[tokio::test]
