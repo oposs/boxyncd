@@ -4,6 +4,14 @@
 
 ### New
 
+### Changed
+
+### Fixed
+
+## 0.11.0 - 2026-12-20
+
+### New
+
 - A `[[sync]]` root can list its patterns in order with `rules = ["INC …", "EXC …"]`. The last line that matches a path decides whether it syncs, so a folder can be added back inside an excluded one. `include` and `exclude` still work and select the same paths as before.
 - At start, boxyncd logs a warning for a `[[sync]]` root whose rules have no `INC` line, because such a root syncs nothing. For a root that still uses `include` and `exclude` it logs the `rules` line that selects the same paths.
 
@@ -11,8 +19,6 @@
 
 - After the upgrade every sync folder with a `filter_file` stops syncing, and `boxyncd status` shows `filter: WAITING for confirmation`. A new report is written next to each filter file, and the folder syncs again once the new key from that report is added as the `CNF` line.
 - The `INC` and `EXC` lines of a filter file are now read from top to bottom, and the last line that matches a path decides, so a folder can be added back inside an excluded one. A file with an `EXC` line above an `INC` line may select other paths than before. The template and the report explain the new order, and the report says when the comments in the file still come from an older template.
-
-### Fixed
 
 ## 0.10.0 - 2026-12-15
 
