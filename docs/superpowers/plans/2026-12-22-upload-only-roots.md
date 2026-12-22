@@ -25,7 +25,7 @@
 
 1. Local folder missing or empty on the first sync of an upload-only root (unmounted share): nothing on Box is trashed, the root waits and logs. Test: Task 3 `guard_upload_empty_never_synced_waits`.
 2. Two roots whose Box folders overlap (same, parent, child), one of them upload-only: the upload-only root does not sync. Test: Task 7 `overlap_*`.
-3. A Box item of a third kind (web link) inside or outside the rules: it is trashed, never downloaded. Test: Task 5 `trash_actions_include_web_links`.
+3. A Box web link: it is never downloaded; it is trashed inside the rules, and outside the rules only in a root with a filter file. Test: Task 5 `trash_actions_include_web_links`.
 4. Admin edits `config.toml` rules of a confirmed upload-only root and restarts without touching the filter file: a new report with a new key appears and the root waits. Test: Task 6 `report_current_requires_same_key`.
 5. A reconciler bug returns `Download` for an upload-only root: the action is refused before it touches the disk. Test: Task 3 `refuses_local_write_table`.
 
@@ -43,10 +43,10 @@
 - [ ] **Step 1: Write the failing tests** in `src/config.rs` tests:
   - `direction_defaults_to_both`: a `[[sync]]` block without `direction` parses to `Direction::Both`.
   - `direction_upload_parses`: `direction = "upload"` parses to `Direction::Upload`, `is_upload_only()` is true.
-  - `direction_unknown_value_is_error`: `direction = "down"` fails to load; the error text contains `direction`.
+  - `direction_unknown_value_is_error`: `direction = "down"` fails to load; the error text contains `direction`, `down` and the root's `local_path`.
   - `upload_with_remote_trash_path_is_error`: `direction = "upload"` plus `remote_trash_path = ".trash"` fails `validate()`; the error contains the root's `local_path` and `remote_trash_path`.
 - [ ] **Step 2: Run** `CARGO_BUILD_JOBS=4 cargo test --lib config::tests::direction -- --test-threads=4` and `... config::tests::upload_with`. Expected: FAIL (no `Direction`).
-- [ ] **Step 3: Implement** the enum, the field and the check in `validate()`. Every place that builds a `SyncRoot` literal (tests, `src/sync/mod.rs` test helpers) gets `direction: Direction::Both` — let the compiler list them.
+- [ ] **Step 3: Implement** the enum, the field and the check in `validate()`. To name the root in the error, deserialize the field as `Option<String>` (`direction_raw`, `#[serde(rename = "direction")]`) and turn it into `Direction` in `validate()`, which bails with `sync root <local_path>: direction must be "both" or "upload", not "<value>"`; `SyncRoot::direction()` then returns the parsed value (so read `root.direction()` wherever later tasks say `root.direction`). Every place that builds a `SyncRoot` literal (tests, `src/sync/mod.rs` test helpers) gets `direction: Direction::Both` — let the compiler list them.
 - [ ] **Step 4: Run** the four tests and the whole suite. Expected: PASS.
 - [ ] **Step 5: Commit** `feat(config): direction per sync root`.
 
@@ -75,12 +75,14 @@
   - `upload_local_only_uploads` → `Upload`; dir → `CreateRemoteDir`
   - `upload_box_only_trashes` (file) → `DeleteRemote`; dir → `DeleteRemote { is_dir: true }`
   - `upload_deleted_on_box_reuploads` (L unchanged vs D) → `Upload`; dir → `CreateRemoteDir`
+  - `upload_deleted_on_box_local_changed_reuploads` (L changed vs D) → `Upload`
   - `upload_deleted_locally_box_changed_trashes` → `DeleteRemote`
+  - `upload_mismatch_defers_children` (via `reconcile`): local dir `a` with file `a/x`, Box file `a`, no DB → `DeleteRemote` for `a` comes before `Upload` of `a/x` in the returned order (children of a mismatch path are queued like re-uploads).
   - `upload_db_only_removes_entry` → `RemoveDbEntry`
   - `upload_never_returns_local_write`: for every combination of (local: none/file/dir) × (remote: none/file/dir) × (db: none/same/changed), the result is never `Download`, `DeleteLocal`, `CreateLocalDir` or `Conflict`.
   - `both_direction_unchanged`: the existing tests pass `Direction::Both` and keep their assertions.
 - [ ] **Step 2: Run** `CARGO_BUILD_JOBS=4 cargo test --lib reconciler::tests -- --test-threads=4`. Expected: FAIL (signature).
-- [ ] **Step 3: Implement.** `reconcile_entry` dispatches on `direction`; the upload branch is a separate `fn reconcile_entry_upload(...) -> Option<SyncAction>`. `reconcile` passes the direction through; its ordering (deletes deepest first, re-uploads after deletes) is unchanged — in upload mode an `Upload` of a path with a DB entry is also queued as a re-upload. `dry-run` (`src/main.rs` ~1139) prints `relative_path` for `del-remote`.
+- [ ] **Step 3: Implement.** `reconcile_entry` dispatches on `direction`; the upload branch is a separate `fn reconcile_entry_upload(...) -> Option<SyncAction>`. `reconcile` passes the direction through; its ordering (deletes deepest first, re-uploads after deletes) is unchanged — in upload mode an `Upload` of a path with a DB entry is also queued as a re-upload. `dry-run` (`src/main.rs` ~1139) prints `relative_path` for `del-remote`. `action_path` (`src/sync/mod.rs` ~2260) returns `Some(relative_path)` for `DeleteRemote`, so a failed Box delete is recorded per path; test `action_path_delete_remote`. In upload mode, paths below a type-mismatch `DeleteRemote` are queued after the deletes, like `deleted_on_box` / `in_folder_of`.
 - [ ] **Step 4: Run** the reconciler tests and the whole suite. Expected: PASS.
 - [ ] **Step 5: Commit** `feat(sync): upload-only reconcile table`.
 
@@ -109,9 +111,16 @@
   - `sync_root` skips `create_dir_all(base_path)` for upload-only roots.
   - `execute_action` first checks `refuses_local_write`; if true it logs `tracing::error!(root, path, action = ..., "refused: upload-only root never writes locally")` and returns `Ok(SyncOutcome::default())`.
   - `fixup_timestamps`: for upload-only roots skip only the branch that sets the local mtime from Box (~394-413); the Box-side branch still runs.
+  - `execute_action` → `RecordSynced` (~1035-1060): for upload-only roots never call `downloader::set_file_mtime` on the local file; set the Box time from the local file instead (as the Box-side branch of `fixup_timestamps` does).
+  - Audit: `rg -n "set_file_mtime|fs::write|create_dir|remove_file|remove_dir|rename" src/sync` and list in the commit message every hit reachable for an upload-only root and why it is allowed (control files only) or now skipped.
   - `resume_root_from_box` (and `run_resume` in `src/main.rs` ~1077) refuses upload-only roots with the message `root <path> is upload-only; use resume without --from-box` and exit code 1.
-- [ ] **Step 4: Run** the new tests and the whole suite. Expected: PASS.
-- [ ] **Step 5: Commit** `feat(sync): upload-only roots never write locally`.
+- [ ] **Step 4: Write engine tests** in `src/sync/mod.rs` tests, next to the existing engine tests (~2628, ~3484; no HTTP needed because the refused paths never reach Box):
+  - `upload_root_execute_actions_refuses_download`: `execute_actions` with a `Download` and a `CreateLocalDir` for an upload-only root on a temp dir → the temp dir holds no new entry.
+  - `upload_root_single_action_refuses_download`: same through `execute_single_action`.
+  - `upload_root_targeted_guard_waits_when_empty`: empty temp dir, `db_count == 0` → `targeted_guard` returns false, the root is not suspended, no alert file exists.
+  - `upload_root_sync_root_does_not_create_local_path`: `local_path` does not exist → after `sync_root` it still does not exist.
+- [ ] **Step 5: Run** the new tests and the whole suite. Expected: PASS.
+- [ ] **Step 6: Commit** `feat(sync): upload-only roots never write locally`.
 
 ### Task 4: Box API — recursive trash, web-link trash, folder path
 
@@ -136,25 +145,27 @@
 ### Task 5: Trash Box items outside the rules and web links
 
 **Files:**
-- Modify: `src/sync/mod.rs` (`RemoteListing` ~2469, `list_remote_folder` ~2479, `walk_remote_tree` ~444, `sync_root` step 4, `execute_action`)
+- Modify: `src/sync/mod.rs` (`RemoteListing` ~2469, `list_remote_folder` ~2479, `walk_remote_tree` ~444, `dry_run` ~140-190, `sync_root` steps 1-4, `execute_action`, `action_path` ~2260)
 - Modify: `src/sync/reconciler.rs` (new action, new pure fn, tests)
 
 **Interfaces:**
 - Consumes: Task 2 (`reconcile`), Task 4 (`delete_folder_recursive`, `delete_web_link`).
 - Produces:
-  - `pub enum RemoteKind { File, Folder, WebLink }` and `pub struct SkippedRemote { pub relative_path: String, pub box_id: String, pub kind: RemoteKind, pub size: u64 }` in `reconciler.rs`.
+  - `pub enum RemoteKind { File, Folder, WebLink }` and `pub struct SkippedRemote { pub relative_path: String, pub box_id: String, pub kind: RemoteKind, pub size: u64, pub outside_rules: bool }` in `reconciler.rs`.
   - `SyncAction::TrashRemote { relative_path: String, box_id: String, kind: RemoteKind }` — executed with `delete_file` / `delete_folder_recursive` / `delete_web_link`; then DB rows at or below `relative_path` are removed.
-  - `walk_remote_tree(&self, folder_id: &str, prefix: &str, filter: &PathFilter, collect_skipped: bool) -> Result<(Vec<RemoteEntry>, UnsyncedDirs, Vec<SkippedRemote>)>`. With `collect_skipped`, items the filter skips are returned as `SkippedRemote` and skipped folders are walked into (their content also lands in the skipped list, for the report); web links are returned as `RemoteKind::WebLink` whether inside or outside the rules. Without it, behaviour is as today and the list is empty.
-  - `pub fn trash_actions(skipped: &[SkippedRemote], trash_outside_rules: bool, is_control: impl Fn(&str) -> bool) -> Vec<SyncAction>` — one `TrashRemote` per topmost skipped item (an item below a skipped folder in the list is covered by the folder); paths for which `is_control` or `is_alert_path` is true are never trashed; with `trash_outside_rules == false` only web links inside the rules are returned.
+  - `walk_remote_tree(&self, folder_id: &str, prefix: &str, filter: &PathFilter, collect_skipped: bool) -> Result<(Vec<RemoteEntry>, UnsyncedDirs, Vec<SkippedRemote>)>`. With `collect_skipped`, items the filter skips are returned as `SkippedRemote { outside_rules: true }` and skipped folders are walked into (their content also lands in the skipped list, for the report); web links inside the rules are returned with `outside_rules: false`. Without `collect_skipped` only web links inside the rules are returned (no walk into skipped folders). Without it, behaviour is as today and the list is empty.
+  - `pub fn trash_actions(skipped: &[SkippedRemote], trash_outside_rules: bool, is_control: impl Fn(&str) -> bool) -> Vec<SyncAction>` — one `TrashRemote` per topmost skipped item (an item below a skipped folder in the list is covered by the folder); paths for which `is_control` or `is_alert_path` is true are never trashed; with `trash_outside_rules == false` only items with `outside_rules == false` (web links inside the rules) are returned.
   - `refuses_local_write` (Task 3) returns false for `TrashRemote`.
 
 - [ ] **Step 1: Write the failing tests** in `reconciler.rs`:
   - `trash_actions_topmost_only`: skipped `old` (Folder), `old/a.exe` (File), `x.lnk` (File) → exactly two actions, for `old` (Folder) and `x.lnk`.
   - `trash_actions_skip_alert_and_control`: `00-BOXYNCD-ALERT.txt` and a path `is_control` accepts → no action.
   - `trash_actions_include_web_links`: a `WebLink` inside the rules is trashed with `trash_outside_rules` true and false.
-  - `trash_actions_no_filter_file_leaves_outside`: `trash_outside_rules == false` → files and folders outside the rules produce no action.
+  - `trash_actions_no_filter_file_leaves_outside`: `trash_outside_rules == false` → files, folders and a web link with `outside_rules: true` produce no action; a web link with `outside_rules: false` is trashed.
+  - `trash_actions_before_deletes` (via the helper below): the `TrashRemote` actions come before the `DeleteRemote` actions of the same pass.
+  - `pass_through_folder_not_trashed`: with rules `["EXC **","INC a/b"]`, the remote verdict of folder `a` is `PassThrough`, so the walk does not report it as skipped (test on `PathFilter::verdict` plus `trash_actions` input built from it).
 - [ ] **Step 2: Run** `CARGO_BUILD_JOBS=4 cargo test --lib reconciler::tests::trash_actions -- --test-threads=4`. Expected: FAIL.
-- [ ] **Step 3: Implement.** In `sync_root` for upload-only roots: call the walk with `collect_skipped = true`, append `trash_actions(&skipped, root.filter_file.is_some(), |p| remote_filter.is_control_file(p))` after the actions of `reconcile` (they run after the deletes). Two-way roots pass `false` and get no trash actions. `dry-run` lists `TrashRemote` as `del-remote <path>`.
+- [ ] **Step 3: Implement.** Factor walk, prune, reconcile and trash into one helper `async fn plan_root_actions(&self, root_index: i64, local_filter: &PathFilter, remote_filter: &PathFilter, db_entries: &[SyncEntry]) -> Result<(Vec<SyncAction>, Vec<LocalEntry>, Vec<RemoteEntry>)>`, used by both `sync_root` and `dry_run` (`src/sync/mod.rs` ~140-190). For upload-only roots it walks with `collect_skipped = root.filter_file.is_some()` and puts `trash_actions(&skipped, root.filter_file.is_some(), |p| remote_filter.is_control_file(p))` before the `DeleteRemote` actions of `reconcile` (so a folder holding skipped items is empty when its delete runs). Two-way roots get no trash actions. `dry-run` lists `TrashRemote` as `del-remote <path>`; `action_path` returns its `relative_path`.
 - [ ] **Step 4: Run** the new tests and the whole suite. Expected: PASS.
 - [ ] **Step 5: Commit** `feat(sync): upload-only roots trash Box items outside the rules`.
 
@@ -170,16 +181,18 @@
 - Consumes: Task 1, Task 5 (`SkippedRemote`, walk with `collect_skipped`).
 - Produces:
   - `pub fn root_rules_key(root: &SyncRoot, rules: &FilterRules) -> String` in `filter.rs`: for `Direction::Both` returns `rules_key(&root.local_path, rules)` unchanged; for `Upload` hashes `b"rules-v2\n"`, `local_path`, `"direction=upload\n"`, the normalized `config.toml` rules of the root, and the normalized filter rules. All three key call sites use it.
-  - `pub fn report_is_current(stored_sha: Option<&str>, file_sha: &str, report_exists: bool, reported_key: Option<&str>, current_key: &str, had_box_data: bool) -> bool` in `filter_flow.rs`: true only when all hold; the early return in `process_filter_file` uses it (parse first, then compute `current_key`).
+  - `pub fn report_is_current(stored_sha: Option<&str>, file_sha: &str, report_exists: bool, reported_key: Option<&str>, current_key: &str) -> bool` in `filter_flow.rs`: true only when the stored sha equals the file sha, the report exists and the reported key equals `current_key`; the early return in `process_filter_file` uses it (parse first, then compute `current_key`). A report built without Box data stores no sha (`record_report` takes `source_sha256: Option<&str>`), so it is never current.
   - `template_text(local_path: &Path, direction: Direction) -> String` and `confirmed_file_text(local_path: &Path, rules: &FilterRules, key: &str, direction: Direction) -> String`; for `Upload` the header's last paragraph reads: "Paths these lines leave out are moved to the Box trash. Files in this folder are never changed or deleted because of this file."; for `Both` the text is as today.
-  - `ReportData` gains `trash: Option<Counts>` (count and bytes per top folder of what would go to the Box trash: Box-only items and, with a filter file, items outside the rules) and `box_reached: bool`. For an upload-only root with `box_reached == false` the report prints that Box could not be reached and that the key follows once it can, and prints no key; `record_report` stores no `source_sha256` and no key in that case.
+  - `classify` gains `direction: Direction` and `skipped: &[SkippedRemote]`. In upload mode: Box-only files and (with a filter file) skipped items count as trash; Box-changed, differing and deleted-on-Box files count as upload; the download and local-delete buckets stay 0. `ReportData` gains `trash: Counts` and `trash_by_top: BTreeMap<String, Counts>` (per top folder, like the other per-folder counts). The existing `box_reachable` field is reused. For an upload-only root with `box_reachable == false` the report prints that Box could not be reached and that the key follows once it can, and prints no key; `record_report` stores no `source_sha256` and no key in that case.
 
 - [ ] **Step 1: Write the failing tests:**
   - `root_rules_key_both_equals_rules_key` (filter.rs).
   - `root_rules_key_upload_changes_with_config_rules`: same filter rules, config rules `["EXC **","INC DAK"]` vs `["EXC **","INC DASY"]` → different keys; `Both` vs `Upload` with the same rules → different keys.
   - `template_upload_text`: `template_text(p, Upload)` contains "moved to the Box trash" and not "Nothing is ever deleted"; `Both` contains "Nothing is ever deleted".
-  - `report_is_current_requires_same_key` (filter_flow.rs): same sha, report exists, `reported_key` `"aaaa"`, `current_key` `"bbbb"` → false; equal keys → true; `had_box_data == false` → false.
-  - `render_upload_trash_counts` (filter_report.rs): a `ReportData` with `trash: Some(..)` renders a line naming the Box trash with count and `human_bytes` size; `box_reached: false` for an upload root renders no `CNF` key.
+  - `report_is_current_requires_same_key` (filter_flow.rs): same sha, report exists, `reported_key` `"aaaa"`, `current_key` `"bbbb"` → false; equal keys → true; stored sha `None` → false.
+  - `classify_upload_has_no_download_or_local_delete` (filter_report.rs): upload mode with a Box-only file, a Box-changed file and a deleted-on-Box file → download and local-delete counts 0, trash 1, upload 2.
+  - `render_upload_trash_counts` (filter_report.rs): `trash` and `trash_by_top` render a line per top folder naming the Box trash with count and `human_bytes` size; `box_reachable: false` for an upload root renders no `CNF` key.
+  - `config_rules_change_writes_new_report` (filter_flow.rs, with the test helper ~551): a confirmed upload root; change its config rules; run `process_filter_file` without touching the filter file → a new report with a different key exists and the root is `Waiting`.
 - [ ] **Step 2: Run** `CARGO_BUILD_JOBS=4 cargo test --lib sync::filter -- --test-threads=4`. Expected: FAIL.
 - [ ] **Step 3: Implement.** `report_data` uses the walk with `collect_skipped` for upload roots and passes the skipped list to `classify`.
 - [ ] **Step 4: Run** the new tests and the whole suite. Expected: PASS.
