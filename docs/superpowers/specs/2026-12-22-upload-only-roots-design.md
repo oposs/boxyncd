@@ -1,7 +1,7 @@
 # Upload-only sync roots — design
 
 Date: 2026-12-22
-Status: draft, reviewed (builder check, pushback), user decisions folded in
+Status: draft, reviewed (builder check, two pushback rounds), user decisions folded in
 Branch: feat/upload-only-roots
 
 ## Why
@@ -106,11 +106,18 @@ other actions, re-uploads after the deletes. A type mismatch converges in two
 passes: this pass trashes the Box item, the next pass sees "L only" and
 uploads. (My call; avoids a combined action.)
 
+**Renames and moves on Box** are not moved back. The full pass sees the new
+path as Box-only (trashed) and the old path as deleted on Box (uploaded again
+in full). This costs a re-upload; the Viewer role on Box prevents it. (My call,
+replaces the earlier "builder to check" item.)
+
 **Both decision paths.** The table applies to the full pass (`reconcile()`)
 and to the per-path event paths that call `reconcile_entry` directly
-(`sync_remote_change`, `sync_local_entry_guarded` in `src/sync/mod.rs`). So a
-change made on Box is undone when its event arrives, not only at the next full
-pass. (My call.)
+(`sync_remote_change`, `sync_local_entry_guarded` in `src/sync/mod.rs`). For tracked
+files and for new files in tracked folders, a change made on Box is undone
+when its event arrives. New Box folders and anything inside them are undone at
+the next full pass: the event path cannot place them (it decides file or
+folder from the DB, and needs a tracked parent). (My call.)
 
 **Paths outside the rules.** In an upload-only root that has a `filter_file`,
 a Box path that the rules (config and filter file) leave out is moved to the
@@ -123,7 +130,10 @@ Box trash, file or folder, with these exceptions:
 
 In an upload-only root without a `filter_file`, Box paths outside the
 `config.toml` rules are left alone, as today: there is no report and no
-confirmation step to show what would go.
+confirmation step to show what would go. Web links inside the rules are
+trashed like any Box-only item. A Box-only folder that holds only items
+outside the rules stays on Box in such a root (the walk prunes it), and the
+docs say so.
 
 Today the Box walk skips such paths and only remembers which folders hold some
 (`UnsyncedDirs`); it does not enter a skipped folder, and `delete_folder` is
@@ -135,6 +145,8 @@ not recursive. In upload-only mode with a filter file:
   (`recursive=true`), not item by item; a skipped file is trashed alone;
 - Box items that are neither files nor folders (web links) are trashed too,
   inside and outside the rules (needs a web-link delete in the API client).
+- The recursive delete is a new API method; the existing `delete_folder` stays
+  non-recursive, as its doc comment promises.
 
 How the skipped entries are passed is the builder's call. (My calls: walk in,
 recursive delete, web links included.)
@@ -157,35 +169,51 @@ files (filter file template, filter report, local alert file).
 - The guard sits in `execute_action`, which both the full pass
   (`execute_actions`) and the event path (`execute_single_action`) call. The
   test covers both paths.
-- `fixup_timestamps` (local mtime from Box) does not run for such a root.
+- `fixup_timestamps` skips only its branch that sets the local mtime from
+  Box; the branch that sets the Box time from the local file still runs.
 - `sync_root` never creates `local_path` for such a root (today it does on
   the first sync).
 - `resume --from-box` is refused for such a root with a message; plain
   `resume` works as today.
-- Any other place that writes below `local_path` from Box data (builder to
-  check: e.g. moves/renames detected from Box events) follows the same rule.
+- Any other place that writes below `local_path` from Box data follows the
+  same rule.
 
 ## Safety
 
 - **Unmounted or empty share.** Today the vanished-root guard allows any root
   that never synced (`db_count == 0`, `src/sync/reconciler.rs:30`), and
-  `sync_root` then creates the folder. For an upload-only root, a missing or
-  empty `local_path` (no content after the filter) makes the root wait and log
-  an error, whatever `db_count` is: nothing is trashed on Box. This also covers
-  a lost or reset DB.
+  `sync_root` then creates the folder. For an upload-only root with a missing
+  or empty `local_path` (no content after the filter):
+  - `db_count > 0`: suspend exactly as today (alert files, sticky until
+    `resume`);
+  - `db_count == 0`: wait and log an error on each pass; no suspend, no alert
+    file, nothing trashed on Box. This also covers a lost or reset DB.
+  The rule lives in `evaluate_root_guard` (it gets the direction), so both
+  `sync_root` and the event path's `targeted_guard` apply it. Tests cover
+  both paths.
 - **Overlapping roots on Box.** At start, boxyncd refuses an upload-only root
-  whose Box folder contains the Box folder of another root (checked through
-  the Box folder's path), because the other root's content would look like
-  Box-only content. Error names both roots. (My call.)
+  whose Box folder is the same as, contains, or lies inside the Box folder of
+  any other root. Otherwise one root's files look Box-only to the other: the
+  upload-only root trashes them, and a two-way root would then delete its
+  local copies. Checked through the Box folder's path (`get_folder_info` must
+  request `path_collection`). The error names both roots. If Box cannot be
+  reached at start, the upload-only root does not sync until the check has
+  passed. (My call.)
 - **Config rules need confirmation.** For an upload-only root with a filter
   file, the confirmation key covers the root's `direction` and its
   `config.toml` rules as well as the filter-file rules. After an admin changes
   those rules (or switches the root to upload), the root waits until the new
   report is confirmed, by the share user or by an admin adding the `CNF` line.
   The key of two-way roots stays as it is, so their confirmations stay valid.
+  A new report must appear without anyone touching the filter file: the
+  "file unchanged, report exists" shortcut in `process_filter_file` also
+  checks that the key the current config gives equals the reported key. Test:
+  change the config rules, restart, a new report with a new key appears.
 - **No confirmation without the Box side.** For an upload-only root, a report
   built while Box could not be reached cannot be confirmed: the report says
-  so, and the key is withheld until a report with Box data exists. (My call.)
+  so, and the key is withheld until a report with Box data exists. Such a
+  report does not count as current, so the next pass builds it again once Box
+  answers. (My call.)
 - A filter file that is not confirmed still syncs nothing, so nothing is
   trashed while the user edits it.
 - The filter report gains, for upload-only roots, a count and size of what
