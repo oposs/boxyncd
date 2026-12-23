@@ -36,6 +36,10 @@ A folder counts as empty when nothing in it matches the rules.
 A suspended root sends no deletions to Box.
 The alert goes to the log, to `boxyncd status` and to `00-BOXYNCD-ALERT.txt` in the Box folder, until **boxyncd resume** releases the root.
 
+A local path that cannot be read counts neither as deleted nor as changed.
+It and its copy on Box stay as they are, and a warning is logged.
+A folder whose content cannot be listed stops each full sync of its root with an error in the log until it can be listed again.
+
 A local folder that is missing at start does not stop the other roots.
 Its local changes are watched from the first full sync that finds the folder with content.
 When a file system is mounted over an existing empty folder after the start, its local changes wait for full syncs until **boxyncd** is restarted.
@@ -150,9 +154,6 @@ An unmounted file system below `local_path` is not detected: its files count as 
 Each file system needs its own root.
 
 A former `remote_trash_path` inside `local_path` is an ordinary folder in an upload-only root, and its files are uploaded unless the folder is moved away or an `EXC` line leaves it out.
-
-A local path that cannot be read keeps its copy on Box, and a warning is logged.
-A folder whose content cannot be listed stops each full sync of its root with an error in the log until it can be listed again.
 
 A root does not sync while its Box folder is the same as, contains or lies inside the Box folder of another root, also of a root that syncs both ways.
 Each full sync checks this, so a folder moved on Box is noticed at the next full sync.

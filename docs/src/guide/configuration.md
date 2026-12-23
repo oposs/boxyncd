@@ -193,7 +193,7 @@ This applies to roots that sync both ways too.
 
 #### Unreadable files
 
-If boxyncd cannot read a local file or folder, it keeps the copy on Box and logs `cannot read the local path, a copy on Box is kept as it is`.
+If boxyncd cannot read a local file, it keeps the copy on Box and logs `cannot read the local path, it and its copy on Box are left as they are`. A folder whose content cannot be listed stops each full sync of the root with `Failed to read dir` in the log. Both apply to roots that sync both ways too.
 
 #### Overlapping Box folders
 

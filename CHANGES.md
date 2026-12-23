@@ -15,6 +15,12 @@
 
 ### Fixed
 
+- A local file that could not be read, for example after a disk error or a change of its permissions, was deleted on Box, or replaced by the version from Box when that had changed. boxyncd now leaves the file and its copy on Box alone and logs `cannot read the local path, it and its copy on Box are left as they are`.
+- When the file system of a sync folder was unmounted while a sync was running, boxyncd deleted the files of the folder on Box or wrote downloaded files into the empty mount point, after which the next full sync deleted the other files on Box. It now stops with `local folder is empty or missing after reading it` or `local folder became empty or went away during the sync` in the log. The next full sync continues if the file system is mounted again, and suspends the root if the folder is still empty.
+- Files edited while boxyncd was not running lost the time of the edit in the next full sync: they got the modification time of the version before, on this computer or on Box. Both copies now keep the time of the edit.
+- A `[[sync]]` root with its `filter_file` in a subfolder, such as `share/boxyncd-filter.txt`, was suspended after its last file was deleted on Box or when the first download of its first sync failed. It now keeps syncing. A root that was suspended for this reason syncs again after `boxyncd resume`.
+- `boxyncd dry-run` listed a `del-remote` line for every synced file when the local folder of a `[[sync]]` root was empty, although a sync suspends such a root. It now shows `Sync preview:  FAIL` with `local folder is empty or missing after reading it`.
+- The cleanup of `remote_trash_path` removed empty folders outside the trash when a symbolic link in the trash pointed to their parent folder. Links are no longer followed, and an expired link whose target is gone is now removed from the trash.
 - `boxyncd dry-run` before the first sync showed `Sync preview:  FAIL (Failed to fetch sync entries … no such table: sync_entries)` for a `[[sync]]` root. It now lists the actions of the first sync.
 - `boxyncd dry-run` showed `up to date` for a `[[sync]]` root that waits for the confirmation of its `filter_file` and syncs nothing. It now says that the root waits and shows the path of the report.
 - `boxyncd start` ended with `Failed to watch root` after the first sync when the local folder of one `[[sync]]` root was missing, so no root synced. It now logs `local folder is missing` and syncs the other roots. The folder is watched once a full sync finds it with content.
