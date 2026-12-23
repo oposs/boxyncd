@@ -83,6 +83,14 @@ impl BoxClient {
 
     /// GET /folders/{id}?fields=id,name — returns folder metadata.
     pub async fn get_folder_info(&self, folder_id: &str) -> Result<BoxFolder> {
+        #[cfg(test)]
+        if let Some(infos) = self.test_folder_info.lock().unwrap().as_ref() {
+            return infos
+                .get(folder_id)
+                .cloned()
+                .with_context(|| format!("no test folder info {folder_id}"));
+        }
+
         let resp = self
             .api_request(Method::GET, &format!("/folders/{folder_id}"))
             .query(&[(

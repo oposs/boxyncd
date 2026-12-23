@@ -110,7 +110,7 @@ pub struct PathCollection {
 
 impl BoxFolder {
     /// Ids of all folders above this one, outermost first, then its own id.
-    #[allow(dead_code)] // used by upload-only roots
+    /// Without a `path_collection` that is only its own id.
     pub fn ancestor_ids(&self) -> Vec<String> {
         self.path_collection
             .iter()

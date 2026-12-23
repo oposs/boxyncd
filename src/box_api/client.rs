@@ -18,6 +18,10 @@ pub struct BoxClient {
     #[cfg(test)]
     pub(crate) test_folders:
         std::sync::Mutex<Option<std::collections::HashMap<String, Vec<super::types::BoxItem>>>>,
+    /// Folder metadata by folder ID that tests use in place of Box.
+    #[cfg(test)]
+    pub(crate) test_folder_info:
+        std::sync::Mutex<Option<std::collections::HashMap<String, super::types::BoxFolder>>>,
 }
 
 impl BoxClient {
@@ -33,6 +37,8 @@ impl BoxClient {
             token_manager,
             #[cfg(test)]
             test_folders: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            test_folder_info: std::sync::Mutex::new(None),
         }
     }
 

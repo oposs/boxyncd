@@ -162,7 +162,8 @@ pub struct SkippedRemote {
 /// The actions that move skipped Box items of an upload-only root to the Box
 /// trash, in path order. An item inside a skipped folder goes with the
 /// folder. Without `trash_outside_rules` only web links inside the rules go.
-/// boxyncd's own files (`is_control`, alert files) stay.
+/// boxyncd's own files (`is_control`, alert files) stay, but one inside a
+/// skipped folder goes with that folder.
 pub fn trash_actions(
     skipped: &[SkippedRemote],
     trash_outside_rules: bool,
@@ -208,6 +209,36 @@ pub fn refuses_local_write(direction: Direction, action: &SyncAction) -> bool {
         | SyncAction::RecordSynced { .. } => false,
     };
     writes_locally && direction == Direction::Upload
+}
+
+/// Whether `action` moves an item that never syncs to the Box trash although
+/// the root is not upload-only.
+pub fn refuses_box_trash(direction: Direction, action: &SyncAction) -> bool {
+    matches!(action, SyncAction::TrashRemote { .. }) && direction != Direction::Upload
+}
+
+/// The pairs of roots whose Box folders are the same or lie one inside the
+/// other, where at least one root is upload-only; that one comes first. Per
+/// root: its index, whether it is upload-only, and the folder ids from the
+/// top of Box down to its own folder.
+pub fn overlap_conflicts(roots: &[(usize, bool, Vec<String>)]) -> Vec<(usize, usize)> {
+    // A root without any folder id counts as overlapping: nothing shows that
+    // it does not.
+    let holds = |above: &[String], own: &[String]| own.last().is_none_or(|id| above.contains(id));
+    let mut conflicts = Vec::new();
+    for (pos, (a, a_upload, a_ids)) in roots.iter().enumerate() {
+        for (b, b_upload, b_ids) in &roots[pos + 1..] {
+            if !(holds(a_ids, b_ids) || holds(b_ids, a_ids)) {
+                continue;
+            }
+            if *a_upload {
+                conflicts.push((*a, *b));
+            } else if *b_upload {
+                conflicts.push((*b, *a));
+            }
+        }
+    }
+    conflicts
 }
 
 /// Drop the actions that treat an unreadable local path as deleted: a Box
@@ -977,6 +1008,86 @@ mod tests {
             assert!(!refuses_local_write(Direction::Upload, a), "{a:?}");
             assert!(!refuses_local_write(Direction::Both, a), "{a:?}");
         }
+    }
+
+    #[test]
+    fn refuses_box_trash_table() {
+        for kind in [RemoteKind::File, RemoteKind::Folder, RemoteKind::WebLink] {
+            let a = trash_remote("a", kind);
+            assert!(refuses_box_trash(Direction::Both, &a), "{a:?}");
+            assert!(!refuses_box_trash(Direction::Upload, &a), "{a:?}");
+        }
+        // A two-way root still deletes on Box what was deleted locally.
+        let delete = delete_remote("a", &remote_file("a", "aaa", "f1"));
+        assert!(!refuses_box_trash(Direction::Both, &delete));
+    }
+
+    /// The conflicts of roots given as `(is_upload_only, folder ids)`.
+    fn overlaps(roots: &[(bool, &[&str])]) -> Vec<(usize, usize)> {
+        let roots: Vec<_> = roots
+            .iter()
+            .enumerate()
+            .map(|(i, (upload, ids))| (i, *upload, ids.iter().map(|s| s.to_string()).collect()))
+            .collect();
+        overlap_conflicts(&roots)
+    }
+
+    #[test]
+    fn overlap_same_folder() {
+        assert_eq!(
+            overlaps(&[(true, &["0", "5"]), (false, &["0", "5"])]),
+            [(0, 1)]
+        );
+    }
+
+    #[test]
+    fn overlap_upload_contains_other() {
+        assert_eq!(
+            overlaps(&[(true, &["0", "5"]), (false, &["0", "5", "7"])]),
+            [(0, 1)]
+        );
+    }
+
+    #[test]
+    fn overlap_upload_inside_other() {
+        assert_eq!(
+            overlaps(&[(true, &["0", "5", "7"]), (false, &["0", "5"])]),
+            [(0, 1)]
+        );
+    }
+
+    #[test]
+    fn overlap_siblings_ok() {
+        assert_eq!(overlaps(&[(true, &["0", "5"]), (false, &["0", "6"])]), []);
+    }
+
+    #[test]
+    fn overlap_two_way_only_ignored() {
+        assert_eq!(
+            overlaps(&[(false, &["0", "5"]), (false, &["0", "5", "7"])]),
+            []
+        );
+    }
+
+    #[test]
+    fn overlap_names_the_upload_only_root_first() {
+        assert_eq!(
+            overlaps(&[(false, &["0", "5"]), (true, &["0", "5", "7"])]),
+            [(1, 0)]
+        );
+    }
+
+    #[test]
+    fn overlap_lists_every_pair_once() {
+        assert_eq!(
+            overlaps(&[
+                (true, &["0"]),
+                (true, &["0", "5"]),
+                (false, &["0", "6"]),
+                (false, &["0", "6", "8"]),
+            ]),
+            [(0, 1), (0, 2), (0, 3)]
+        );
     }
 
     fn unreadable(paths: &[&str]) -> HashSet<String> {

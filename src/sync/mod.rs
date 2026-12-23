@@ -89,6 +89,9 @@ pub struct SyncEngine {
     /// Roots whose missing filter file was not written because the folder
     /// looks unmounted; the reason is logged once per root.
     pub(crate) held_filter_files: std::sync::Mutex<std::collections::HashSet<i64>>,
+    /// Per upload-only root the roots whose Box folder overlaps its own.
+    /// Without an entry the check has not been made yet.
+    overlaps: std::sync::Mutex<std::collections::HashMap<i64, Vec<usize>>>,
 }
 
 impl SyncEngine {
@@ -105,6 +108,7 @@ impl SyncEngine {
             config,
             semaphore: Arc::new(Semaphore::new(max_concurrent)),
             held_filter_files: std::sync::Mutex::new(std::collections::HashSet::new()),
+            overlaps: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -127,6 +131,104 @@ impl SyncEngine {
         })
     }
 
+    /// The roots whose Box folder is the same as, contains, or lies inside the
+    /// Box folder of this upload-only root; none for a two-way root. To each
+    /// of the two the files of the other look deleted locally, so the
+    /// upload-only root would trash them.
+    ///
+    /// Box is asked once for the folders of all roots. An error means that
+    /// the check could not be made; it is made again on the next call.
+    async fn overlapping_roots(&self, root_index: i64) -> Result<Vec<usize>> {
+        let roots = &self.config.sync;
+        let index = root_index as usize;
+        if !roots[index].is_upload_only() || roots.len() < 2 {
+            return Ok(Vec::new());
+        }
+        if let Some(known) = self.overlaps.lock().unwrap().get(&root_index) {
+            return Ok(known.clone());
+        }
+
+        // The config alone shows this one, so it needs no answer from Box.
+        let same_folder: Vec<usize> = (0..roots.len())
+            .filter(|&i| i != index && roots[i].box_folder_id == roots[index].box_folder_id)
+            .collect();
+        if !same_folder.is_empty() {
+            return Ok(same_folder);
+        }
+
+        let mut paths = Vec::new();
+        for (i, root) in roots.iter().enumerate() {
+            let folder = self.client.get_folder_info(&root.box_folder_id).await?;
+            let ids = folder.ancestor_ids();
+            // "0" is the top folder of every Box account. A path that does
+            // not start there may miss the folder of another root.
+            anyhow::ensure!(
+                folder.path_collection.is_some() && ids.first().is_some_and(|id| id == "0"),
+                "Box did not tell where folder {} is",
+                root.box_folder_id
+            );
+            paths.push((i, root.is_upload_only(), ids));
+        }
+        let conflicts = reconciler::overlap_conflicts(&paths);
+
+        let mut overlaps = self.overlaps.lock().unwrap();
+        for (i, _, _) in paths.iter().filter(|(_, upload_only, _)| *upload_only) {
+            // Two upload-only roots come as one pair that counts for both.
+            let others = conflicts
+                .iter()
+                .filter_map(|&(a, b)| match *i {
+                    i if i == a => Some(b),
+                    i if i == b => Some(a),
+                    _ => None,
+                })
+                .collect();
+            overlaps.insert(*i as i64, others);
+        }
+        Ok(overlaps.get(&root_index).cloned().unwrap_or_default())
+    }
+
+    /// Name this root and the `others` its Box folder overlaps with.
+    fn describe_overlap(&self, root_index: i64, others: &[usize]) -> String {
+        let name = |i: usize| {
+            let root = &self.config.sync[i];
+            format!(
+                "{} (Box folder {})",
+                root.local_path.display(),
+                root.box_folder_id
+            )
+        };
+        let others: Vec<String> = others.iter().map(|&i| name(i)).collect();
+        format!(
+            "upload-only root {} overlaps on Box with {}",
+            name(root_index as usize),
+            others.join(", ")
+        )
+    }
+
+    /// Whether the root may sync as far as overlapping Box folders go; the
+    /// log says why not.
+    async fn overlap_check_passed(&self, root_index: i64) -> bool {
+        match self.overlapping_roots(root_index).await {
+            Ok(others) if others.is_empty() => true,
+            Ok(others) => {
+                tracing::error!(
+                    "not syncing: {}. Change the config and restart boxyncd",
+                    self.describe_overlap(root_index, &others)
+                );
+                false
+            }
+            Err(e) => {
+                tracing::warn!(
+                    root = %self.config.sync[root_index as usize].local_path.display(),
+                    error = format!("{e:#}"),
+                    "not syncing yet: cannot check whether the Box folder of this \
+                     upload-only root overlaps the one of another root"
+                );
+                false
+            }
+        }
+    }
+
     /// Dry-run: walk trees, reconcile, and return actions per root without executing.
     pub async fn dry_run(&self) -> Vec<(usize, Result<Vec<SyncAction>>)> {
         let mut results = Vec::new();
@@ -134,6 +236,16 @@ impl SyncEngine {
             let root_index = index as i64;
 
             let result = async {
+                let others = self
+                    .overlapping_roots(root_index)
+                    .await
+                    .context("cannot check whether the Box folder overlaps another root's")?;
+                anyhow::ensure!(
+                    others.is_empty(),
+                    "{}",
+                    self.describe_overlap(root_index, &others)
+                );
+
                 let (RootFilter::Ready(local_filter), RootFilter::Ready(remote_filter)) = (
                     self.root_filter(root_index, Side::Local).await?,
                     self.root_filter(root_index, Side::Remote).await?,
@@ -266,6 +378,10 @@ impl SyncEngine {
                 return Ok(SyncOutcome::default());
             }
             reconciler::RootGuard::Ok => {}
+        }
+
+        if !self.overlap_check_passed(root_index).await {
+            return Ok(SyncOutcome::default());
         }
 
         // Ensure local root directory exists — ONLY on first-ever sync. Never
@@ -805,6 +921,15 @@ impl SyncEngine {
             );
             return Ok(SyncOutcome::default());
         }
+        if reconciler::refuses_box_trash(root.direction(), action) {
+            tracing::error!(
+                root = %root.local_path.display(),
+                path = action_path(action).unwrap_or(""),
+                action = ?action,
+                "refused: only an upload-only root trashes Box items that never sync"
+            );
+            return Ok(SyncOutcome::default());
+        }
 
         let mut outcome = SyncOutcome::default();
         match action {
@@ -967,11 +1092,15 @@ impl SyncEngine {
                 box_id,
                 kind,
             } => {
+                let reason = match kind {
+                    RemoteKind::WebLink => "a web link",
+                    RemoteKind::File | RemoteKind::Folder => "outside the rules",
+                };
                 tracing::info!(
                     root = %root.local_path.display(),
                     path = %relative_path,
                     kind = ?kind,
-                    "moving to the Box trash: outside the rules or a web link"
+                    "moving to the Box trash: {reason}"
                 );
                 match kind {
                     RemoteKind::File => self.client.delete_file(box_id, None).await?,
@@ -1480,8 +1609,9 @@ impl SyncEngine {
             .await
     }
 
-    /// The vanished-root gate of a targeted change: false when the root is
-    /// suspended, gets suspended now, or waits for its local folder.
+    /// The gate of a targeted change: false when the root is suspended, gets
+    /// suspended now, or waits for its local folder, and for an upload-only
+    /// root that overlaps another one on Box or was not checked for that yet.
     async fn targeted_guard(&self, root_index: i64) -> Result<bool> {
         let root = &self.config.sync[root_index as usize];
         let base_path = &root.local_path;
@@ -1500,7 +1630,7 @@ impl SyncEngine {
         };
         let has_content = root_has_content_at(base_path, &local_filter, self.charset()).await;
         match reconciler::evaluate_root_guard(db_count, false, has_content, root.direction()) {
-            reconciler::RootGuard::Ok => Ok(true),
+            reconciler::RootGuard::Ok => Ok(self.overlap_check_passed(root_index).await),
             reconciler::RootGuard::Wait(reason) => {
                 tracing::error!(
                     root = %base_path.display(),
@@ -3609,6 +3739,216 @@ mod guard_tests {
         assert!(!state::is_suspended(&pool, 0).await.unwrap());
         assert_eq!(state::count_for_root(&pool, 0).await.unwrap(), 0);
         assert!(names_in(root.path()).is_empty());
+    }
+
+    /// Root 0 is upload-only on Box folder 5 and root 1 two-way on folder
+    /// `other_id`. Root 0 holds "a.txt" and tracks "gone.txt", which is
+    /// deleted locally: a pass that runs tries to delete it on Box, which
+    /// fails for want of a Box login and marks the DB row.
+    struct OverlapFixture {
+        roots: [tempfile::TempDir; 2],
+        _tokens: tempfile::TempDir,
+        engine: SyncEngine,
+    }
+
+    impl OverlapFixture {
+        async fn new(other_id: &str) -> Self {
+            let roots = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+            let tokens = tempfile::tempdir().unwrap();
+            let mut engine = upload_engine(roots[0].path(), tokens.path(), mem_pool().await);
+            engine.config.sync[0].box_folder_id = "5".into();
+            let mut other = root_cfg(&[], &[]);
+            other.local_path = roots[1].path().to_path_buf();
+            other.box_folder_id = other_id.into();
+            engine.config.sync.push(other);
+
+            std::fs::write(roots[0].path().join("a.txt"), b"a").unwrap();
+            let mut gone = entry("gone.txt");
+            gone.sync_root_index = 0;
+            gone.box_id = Some("b1".into());
+            state::upsert(&engine.pool, &gone).await.unwrap();
+            let on_box = serde_json::from_value(serde_json::json!({
+                "type": "file", "id": "b1", "name": "gone.txt", "size": 1, "sha1": "x"
+            }))
+            .unwrap();
+            *engine.client.test_folders.lock().unwrap() =
+                Some([(other_id.into(), vec![]), ("5".into(), vec![on_box])].into());
+            Self {
+                roots,
+                _tokens: tokens,
+                engine,
+            }
+        }
+
+        /// Let Box know these folders: `(id, ids of the folders above it)`,
+        /// `None` for an answer without a path.
+        fn box_paths(&self, folders: &[(&str, Option<&[&str]>)]) {
+            let infos = folders
+                .iter()
+                .map(|(id, above)| {
+                    let mut info = serde_json::json!({"id": id, "name": "n"});
+                    if let Some(above) = above {
+                        let entries: Vec<_> = above
+                            .iter()
+                            .map(|a| serde_json::json!({"id": a, "name": "n"}))
+                            .collect();
+                        info["path_collection"] = serde_json::json!({ "entries": entries });
+                    }
+                    (id.to_string(), serde_json::from_value(info).unwrap())
+                })
+                .collect();
+            *self.engine.client.test_folder_info.lock().unwrap() = Some(infos);
+        }
+
+        /// Whether a full pass of root 0 came as far as acting on Box.
+        async fn pass_acts(&self) -> bool {
+            self.engine.sync_root(0).await.unwrap();
+            let row = state::get_by_path(&self.engine.pool, 0, "gone.txt")
+                .await
+                .unwrap()
+                .unwrap();
+            row.sync_status == "error"
+        }
+
+        /// Whether events reach Box. Each of them needs a Box call, which
+        /// fails for want of a login.
+        async fn events_act(&self) -> bool {
+            let ev = super::RemoteEvent {
+                event_type: "ITEM_UPLOAD".into(),
+                box_id: Some("b1".into()),
+                name: Some("gone.txt".into()),
+                parent_id: Some("5".into()),
+            };
+            let acts = [
+                self.engine.sync_local_change(0, "gone.txt").await.is_err(),
+                self.engine.sync_local_entry(0, "gone.txt").await.is_err(),
+                self.engine.sync_remote_change(0, &ev).await.is_err(),
+                self.engine.targeted_guard(0).await.unwrap(),
+            ];
+            assert!(acts.iter().all(|a| *a == acts[0]), "{acts:?}");
+            acts[0]
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_root_next_to_other_root_syncs() {
+        let f = OverlapFixture::new("6").await;
+        f.box_paths(&[("5", Some(&["0"])), ("6", Some(&["0"]))]);
+        assert!(f.events_act().await);
+        assert!(f.pass_acts().await);
+        // Checked once: later passes do not ask Box again.
+        f.box_paths(&[]);
+        assert!(f.events_act().await);
+    }
+
+    #[tokio::test]
+    async fn upload_root_overlapping_other_root_never_syncs() {
+        for (above_5, above_7) in [(&["0"][..], &["0", "5"][..]), (&["0", "7"][..], &["0"][..])] {
+            let f = OverlapFixture::new("7").await;
+            f.box_paths(&[("5", Some(above_5)), ("7", Some(above_7))]);
+            assert!(!f.pass_acts().await);
+            assert!(!f.events_act().await);
+            assert!(!f.pass_acts().await);
+            assert!(!state::is_suspended(&f.engine.pool, 0).await.unwrap());
+
+            // An event can be the first to need the check, too.
+            let f = OverlapFixture::new("7").await;
+            f.box_paths(&[("5", Some(above_5)), ("7", Some(above_7))]);
+            assert!(!f.events_act().await);
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_roots_overlapping_each_other_both_wait() {
+        let mut f = OverlapFixture::new("7").await;
+        f.engine.config.sync[1].direction_raw = Some("upload".into());
+        std::fs::write(f.roots[1].path().join("b.txt"), b"b").unwrap();
+        f.box_paths(&[("5", Some(&["0"])), ("7", Some(&["0", "5"]))]);
+        assert!(!f.engine.targeted_guard(0).await.unwrap());
+        assert!(!f.engine.targeted_guard(1).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn same_box_folder_is_refused_without_box() {
+        let f = OverlapFixture::new("5").await;
+        // No folder info at all: Box cannot be asked.
+        assert!(!f.pass_acts().await);
+        assert!(!f.events_act().await);
+        assert_eq!(f.engine.overlapping_roots(0).await.unwrap(), [1]);
+    }
+
+    #[tokio::test]
+    async fn upload_root_waits_while_overlap_cannot_be_checked() {
+        let known: Option<&[&str]> = Some(&["0"]);
+        for folders in [
+            // Box does not answer for one of the two folders.
+            &[("5", known)][..],
+            &[("6", known)],
+            // It answers without the path, or with one that has no top.
+            &[("5", None), ("6", known)],
+            &[("5", known), ("6", None)],
+            &[("5", known), ("6", Some(&[]))],
+            &[("5", Some(&["3"])), ("6", known)],
+        ] {
+            let f = OverlapFixture::new("6").await;
+            f.box_paths(folders);
+            assert!(!f.pass_acts().await, "{folders:?}");
+            assert!(!f.events_act().await, "{folders:?}");
+            assert!(f.engine.dry_run().await.remove(0).1.is_err());
+
+            // Nothing was recorded: the check runs again and passes.
+            f.box_paths(&[("5", known), ("6", known)]);
+            assert!(f.pass_acts().await, "{folders:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn dry_run_reports_overlap() {
+        let f = OverlapFixture::new("7").await;
+        f.box_paths(&[("5", Some(&["0"])), ("7", Some(&["0", "5"]))]);
+        let mut results = f.engine.dry_run().await;
+        assert!(results.remove(1).1.is_ok(), "the two-way root still syncs");
+        let err = format!("{:#}", results.remove(0).1.unwrap_err());
+        for part in [
+            f.roots[0].path().to_str().unwrap(),
+            f.roots[1].path().to_str().unwrap(),
+            "Box folder 5",
+            "Box folder 7",
+        ] {
+            assert!(err.contains(part), "no {part}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn two_way_roots_are_not_checked_for_overlap() {
+        let mut f = OverlapFixture::new("5").await;
+        f.engine.config.sync[0].direction_raw = None;
+        // Would be an error if Box were asked.
+        f.box_paths(&[]);
+        assert!(f.engine.overlapping_roots(0).await.unwrap().is_empty());
+        assert!(f.engine.targeted_guard(0).await.unwrap());
+        assert!(f.engine.overlaps.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn two_way_root_refuses_box_trash() {
+        let root = tempfile::tempdir().unwrap();
+        let tokens = tempfile::tempdir().unwrap();
+        let mut engine = upload_engine(root.path(), tokens.path(), mem_pool().await);
+        let action = super::SyncAction::TrashRemote {
+            relative_path: "d".into(),
+            box_id: "1".into(),
+            kind: super::RemoteKind::Folder,
+        };
+        let run = async |engine: &SyncEngine| {
+            engine
+                .execute_single_action(0, &action, root.path(), None, None)
+                .await
+        };
+        assert!(run(&engine).await.is_err(), "tries, without a Box login");
+        engine.config.sync[0].direction_raw = None;
+        let out = run(&engine).await.unwrap();
+        assert!(!out.modified_remote);
     }
 
     #[tokio::test]
