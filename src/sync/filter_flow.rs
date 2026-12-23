@@ -591,6 +591,9 @@ mod tests {
     const FILTER: &str = "boxyncd-filter.txt";
     const REPORT: &str = "boxyncd-filter-report.txt";
 
+    /// An item on Box: `(type, ID, name, size)`.
+    type BoxItem<'a> = (&'a str, &'a str, &'a str, u64);
+
     /// One root with a filter file and an engine without Box access.
     struct Fixture {
         root: TempDir,
@@ -655,9 +658,9 @@ mod tests {
             self.engine.config.sync[0].rules = Some(rules.iter().map(|s| s.to_string()).collect());
         }
 
-        /// Let Box answer with these folders: `(folder ID, items)`, an item
-        /// being `(type, ID, name, size)`. The root is folder 1.
-        fn box_has(&self, folders: &[(&str, &[(&str, &str, &str, u64)])]) {
+        /// Let Box answer with these folders: `(folder ID, items)`. The root
+        /// is folder 1.
+        fn box_has(&self, folders: &[(&str, &[BoxItem])]) {
             let folders = folders
                 .iter()
                 .map(|(id, items)| {
