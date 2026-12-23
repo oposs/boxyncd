@@ -965,6 +965,9 @@ impl SyncEngine {
                 .await
             {
                 Ok(action_outcome) => outcome.merge(action_outcome),
+                // The outcome so far is lost with it: the events that Box
+                // sends for this pass's own changes are not suppressed, but
+                // checked one by one.
                 Err(e) if e.is::<RootVanished>() => return Err(e),
                 Err(e) => {
                     tracing::error!(error = format!("{e:#}"), action = ?action, "action failed");
@@ -3446,9 +3449,11 @@ impl RootProbe<'_> {
     /// goes. An empty root folder may just not be mounted: the file would come
     /// back untracked and be uploaded again.
     ///
-    /// The folder may be empty when this pass or event deletes all that the
-    /// root tracks. Else the remaining rows would make the next pass suspend
-    /// the root anyway.
+    /// The folder may be empty when this pass or event deletes locally all that
+    /// the root tracks. Rows whose Box item the pass is still to delete count
+    /// as remaining: that delete must not run while the folder may be
+    /// unmounted. When the user empties the folder during such a pass, the pass
+    /// ends here and the next one suspends the root.
     async fn check_absent(&self, pool: &SqlitePool, root_index: i64) -> Result<()> {
         if self.has_content().await {
             return Ok(());
