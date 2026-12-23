@@ -45,6 +45,9 @@ fn is_change(kind: &EventKind) -> bool {
 /// rapid-fire inotify bursts (e.g., editor save = truncate + write).
 /// Reads do not produce events.
 ///
+/// A root whose folder is missing is left out until
+/// [`WatcherHandle::rewatch`] finds it.
+///
 /// The watcher runs until the returned `WatcherHandle` is dropped.
 pub fn start_local_watchers(
     roots: &[(usize, PathBuf)],
@@ -95,10 +98,23 @@ pub fn start_local_watchers(
 
     // Watch each root recursively
     for (index, root_path) in &root_map {
-        debouncer
-            .watch(root_path, notify::RecursiveMode::Recursive)
-            .with_context(|| format!("Failed to watch root {}: {}", index, root_path.display()))?;
-        tracing::info!(root = %root_path.display(), "watching for local changes");
+        match debouncer.watch(root_path, notify::RecursiveMode::Recursive) {
+            Ok(()) => tracing::info!(root = %root_path.display(), "watching for local changes"),
+            // The other roots must still sync; `rewatch` picks this one up.
+            Err(_) if is_missing(root_path) => {
+                tracing::error!(
+                    root = %root_path.display(),
+                    "local folder is missing: its changes are not seen until a full sync \
+                     finds the folder again"
+                );
+                unwatched.lock().unwrap().insert(*index);
+            }
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("Failed to watch root {}: {}", index, root_path.display())
+                });
+            }
+        }
     }
 
     Ok((
@@ -111,17 +127,22 @@ pub fn start_local_watchers(
     ))
 }
 
+/// Whether there is nothing at `path`; false when that cannot be told.
+fn is_missing(path: &Path) -> bool {
+    std::fs::metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
 /// Handle that keeps the watcher alive. Drop to stop watching.
 pub struct WatcherHandle {
     debouncer: Debouncer<notify::RecommendedWatcher, NoCache>,
     roots: Vec<(usize, PathBuf)>,
-    /// Roots whose folder was removed or unmounted: the kernel dropped
-    /// their watch.
+    /// Roots whose folder was missing at start, or was removed or unmounted
+    /// later, which makes the kernel drop their watch.
     unwatched: Arc<Mutex<BTreeSet<usize>>>,
 }
 
 impl WatcherHandle {
-    /// Watch the removed roots again whose folder is back. An empty folder
+    /// Watch the unwatched roots whose folder is there again. An empty folder
     /// is left alone: an unmounted mount point is an empty folder, and a
     /// watch on it would not see the file system mounted over it later.
     pub fn rewatch(&mut self) {
@@ -374,6 +395,38 @@ mod tests {
         let b = root.join("b.txt");
         std::fs::write(&b, b"b").unwrap();
         assert!(!wait_for(&mut rx, &b).await.rescan);
+    }
+
+    #[tokio::test]
+    async fn root_missing_at_start_is_watched_once_it_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        let (missing, good) = (dir.join("missing"), dir.join("good"));
+        std::fs::create_dir(&good).unwrap();
+        let roots = [(0, missing.clone()), (1, good.clone())];
+        let (mut rx, mut handle) = start_local_watchers(&roots, 100).unwrap();
+
+        let a = good.join("a.txt");
+        std::fs::write(&a, b"a").unwrap();
+        assert_eq!(wait_for(&mut rx, &a).await.root_index, 1);
+
+        std::fs::create_dir(&missing).unwrap();
+        std::fs::write(missing.join("b.txt"), b"b").unwrap();
+        handle.rewatch();
+        assert!(handle.unwatched.lock().unwrap().is_empty());
+        let c = missing.join("c.txt");
+        std::fs::write(&c, b"c").unwrap();
+        let change = wait_for(&mut rx, &c).await;
+        assert_eq!((change.root_index, change.rescan), (0, false));
+    }
+
+    /// A folder that is there but cannot be watched is no missing one.
+    #[tokio::test]
+    async fn root_that_cannot_be_watched_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(start_local_watchers(&[(0, file.join("root"))], 100).is_err());
     }
 
     #[tokio::test]
