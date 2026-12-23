@@ -32,13 +32,14 @@ A full sync of every root runs at start and then every `full_sync_interval_secs`
 When both sides changed a file differently, the local file keeps its name and the Box version is saved next to it as `<name> (Conflicted Copy <date> <time>)<ext>`.
 
 A sync root whose local folder vanishes or is emptied while files are tracked in it is suspended.
-A folder counts as empty when nothing in it matches the rules.
+A folder counts as empty when nothing in it matches the rules; symbolic links and special files do not count.
 A suspended root sends no deletions to Box.
 The alert goes to the log, to `boxyncd status` and to `00-BOXYNCD-ALERT.txt` in the Box folder, until **boxyncd resume** releases the root.
 
 A local path that cannot be read counts neither as deleted nor as changed.
 It and its copy on Box stay as they are, and a warning is logged.
 A folder whose content cannot be listed stops each full sync of its root with an error in the log until it can be listed again.
+When it is `local_path` itself, it counts as empty or missing.
 
 A local folder that is missing at start does not stop the other roots.
 Its local changes are watched from the first full sync that finds the folder with content.

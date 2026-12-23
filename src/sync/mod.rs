@@ -578,7 +578,16 @@ impl SyncEngine {
         if !trusted {
             // Only the folders that lead to the filter file can be tracked
             // here. With the share not mounted they look deleted.
-            actions.retain(|a| !matches!(a, SyncAction::DeleteRemote { .. }));
+            actions.retain(|a| {
+                let SyncAction::DeleteRemote { relative_path, .. } = a else {
+                    return true;
+                };
+                tracing::info!(
+                    path = %relative_path,
+                    "kept on Box: the local folder is empty (file system not mounted?)"
+                );
+                false
+            });
         }
         Ok(RootPlan {
             actions,
@@ -2727,6 +2736,11 @@ impl SyncEngine {
             filter_folders,
             leaving,
         };
+        if matches!(action, SyncAction::RemoveDbEntry { .. }) {
+            // The item is gone on Box. Without its row the file would be
+            // uploaded again once an unmounted share is back.
+            probe.check_absent(&self.pool, root_index).await?;
+        }
         let _permit = self.semaphore.acquire().await?;
         let mut outcome = SyncOutcome::default();
 
@@ -2802,7 +2816,9 @@ impl SyncEngine {
                  \x20        {cli} resume --from-box\n\
                  \x20    (re-downloads missing files from Box, keeps any extra\n\
                  \x20     local files; refused if a present file has local edits.)\n\n\
-                 Neither recovery option above deletes anything on Box.\n"
+                 Option B deletes nothing on Box. Option A does so in one case:\n\
+                 when a file or folder was replaced by a symbolic link, the sync\n\
+                 after it deletes that item on Box. Put the real files back first.\n"
             )
         };
         let body = format!(
@@ -7121,6 +7137,72 @@ mod guard_tests {
         };
         assert!(fixup("b").await.is_err(), "the local time must go to Box");
         assert!(fixup("new").await.is_ok());
+    }
+
+    /// A row whose upload failed in the same pass keeps the old time of Box:
+    /// the content there is still the old one.
+    #[tokio::test]
+    async fn fixup_leaves_a_row_whose_action_failed() {
+        let f = MovedFixture::new(true, "123").await;
+        let db = state::get_all_for_root(&f.engine.pool, 0).await.unwrap();
+        let row = db.iter().find(|e| e.relative_path == "d/t.txt").unwrap();
+        let local = [super::LocalEntry {
+            relative_path: "d/t.txt".into(),
+            is_dir: false,
+            sha1: Some("x".into()),
+            size: 1,
+            modified_at: "2020-01-01T00:00:00Z".into(),
+        }];
+        let remote = [remote_entry("d/t.txt", "ft", "2025-01-01T00:00:00Z")];
+        state::set_error(&f.engine.pool, row.id, "upload failed")
+            .await
+            .unwrap();
+        f.engine
+            .fixup_timestamps(0, f.root.path(), &db, &remote, &local)
+            .await
+            .unwrap();
+        assert_eq!(f.writes(), Vec::<String>::new());
+        let row = state::get_by_path(&f.engine.pool, 0, "d/t.txt").await;
+        assert_eq!(row.unwrap().unwrap().sync_status, "error");
+    }
+
+    /// An item is gone on Box, and the share was unmounted after the gate: the
+    /// file is not known to be gone here, so its row stays.
+    #[tokio::test]
+    async fn event_keeps_the_row_in_an_unmounted_root() {
+        let f = MovedFixture::new(false, "123").await;
+        f.delete_locally("keep.txt");
+        f.delete_locally("d/t.txt");
+        let row = state::get_by_path(&f.engine.pool, 0, "d/t.txt").await;
+        let forget = super::SyncAction::RemoveDbEntry {
+            entry_id: row.unwrap().unwrap().id,
+        };
+        let run = async || {
+            f.engine
+                .execute_single_action(0, &forget, f.root.path(), None, None)
+                .await
+        };
+        f.delete_locally("d");
+        assert!(run().await.is_err());
+        assert_eq!(f.tracked().await, ["d", "d/t.txt"]);
+
+        std::fs::create_dir(f.root.path().join("d")).unwrap();
+        run().await.unwrap();
+        assert_eq!(f.tracked().await, ["d"]);
+    }
+
+    /// The alert names the one way in which a resume deletes on Box.
+    #[tokio::test]
+    async fn two_way_alert_warns_of_links() {
+        let root = tempfile::tempdir().unwrap();
+        let tokens = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("keep.txt"), b"x").unwrap();
+        let pool = mem_pool().await;
+        state::suspend(&pool, 0, "test").await.unwrap();
+        let engine = targeted_engine(root.path(), tokens.path(), &[], &[], pool);
+        engine.sync_root(0).await.unwrap();
+        let text = std::fs::read_to_string(root.path().join(ALERT_FILENAME)).unwrap();
+        assert!(text.contains("symbolic link"), "{text}");
     }
 
     /// The share was unmounted while Box was listed: the first check passed,
