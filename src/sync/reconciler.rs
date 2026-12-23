@@ -20,7 +20,8 @@ pub enum RootGuard {
 
 /// Decide whether a root is safe to sync.
 ///
-/// - `db_count`: number of tracked sync entries for the root.
+/// - `db_count`: number of tracked sync entries for the root, without the
+///   folders that lead to its filter file.
 /// - `already_suspended`: whether the root is already marked suspended.
 /// - `has_content`: whether the local root has ≥1 non-excluded, non-alert child.
 ///

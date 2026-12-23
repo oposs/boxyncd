@@ -14,8 +14,8 @@ use super::filter::{self, Activation, FilterRules, ParsedFilter, PathFilter, Rep
 use super::filter_report::{self, ReportData, ReportInput, ReportStatus};
 use super::state::{self, FilterState};
 use super::{
-    RootFilter, SyncEngine, SyncEntry, control_only_folder, root_has_content_at,
-    trashes_outside_rules,
+    RootFilter, SyncEngine, SyncEntry, control_only_folder, count_expecting_content,
+    root_has_content_at, trashes_outside_rules,
 };
 use crate::config::{Direction, SyncRoot};
 
@@ -136,14 +136,10 @@ impl SyncEngine {
         // An upload-only root syncs nothing while it is empty, so for it the
         // same holds while it tracks nothing. A new two-way root may well be
         // empty and needs the template to start.
-        let tracks_files = state::count_for_root(&self.pool, root_index).await? > 0;
+        let control = PathFilter::new(root, Side::Local);
+        let tracks_files = count_expecting_content(&self.pool, root_index, &control).await? > 0;
         if (tracks_files || root.is_upload_only())
-            && !holds_more_than_control_files(
-                &root.local_path,
-                &PathFilter::new(root, Side::Local),
-                self.charset(),
-            )
-            .await
+            && !holds_more_than_control_files(&root.local_path, &control, self.charset()).await
         {
             if self
                 .held_filter_files

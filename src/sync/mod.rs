@@ -350,7 +350,10 @@ impl SyncEngine {
 
         // --- Vanished-root safety gate (runs BEFORE any create_dir_all) ---
         let db_entries = state::get_all_for_root(&self.pool, root_index).await?;
-        let db_count = db_entries.len() as u64;
+        let db_count = db_entries
+            .iter()
+            .filter(|e| row_expects_content(e, &local_filter))
+            .count() as u64;
         let already_suspended = state::is_suspended(&self.pool, root_index).await?;
         let has_content = root_has_content_at(base_path, &local_filter, self.charset()).await;
 
@@ -516,25 +519,27 @@ impl SyncEngine {
             .await?;
         // A two-way root that tracks nothing deletes nothing, and its first
         // sync fills an empty folder.
-        if root.is_upload_only() || !db_entries.is_empty() {
+        let has_content = root_has_content_at(base_path, local_filter, self.charset()).await;
+        let trusted = walk_is_trusted(&walk, has_content);
+        let expects_content = db_entries
+            .iter()
+            .any(|e| row_expects_content(e, local_filter));
+        if !trusted && (root.is_upload_only() || expects_content) {
             // Listing Box takes time: the share may have been unmounted since
             // the check before it, and its files would look deleted. An error
             // instead of a suspension: a dry-run gets here too and must not
             // write to the DB, and the next pass suspends the root if the
             // folder is still empty.
-            let has_content = root_has_content_at(base_path, local_filter, self.charset()).await;
-            if !walk_is_trusted(&walk, has_content) {
-                anyhow::ensure!(
-                    !has_content,
-                    "local folder is not empty, but reading it found nothing that syncs \
-                     (only symbolic links or special files, or mounted just now?), \
-                     nothing was changed"
-                );
-                anyhow::bail!(
-                    "local folder is empty or missing after reading it \
-                     (file system not mounted?), nothing was changed"
-                );
-            }
+            anyhow::ensure!(
+                !has_content,
+                "local folder is not empty, but reading it found nothing that syncs \
+                 (only symbolic links or special files, or mounted just now?), \
+                 nothing was changed"
+            );
+            anyhow::bail!(
+                "local folder is empty or missing after reading it \
+                 (file system not mounted?), nothing was changed"
+            );
         }
 
         let LocalWalk {
@@ -565,7 +570,12 @@ impl SyncEngine {
             db_entries,
             root.direction(),
         ));
-        let actions = leave_unreadable_alone(root, actions, &unreadable, db_entries);
+        let mut actions = leave_unreadable_alone(root, actions, &unreadable, db_entries);
+        if !trusted {
+            // Only the folders that lead to the filter file can be tracked
+            // here. With the share not mounted they look deleted.
+            actions.retain(|a| !matches!(a, SyncAction::DeleteRemote { .. }));
+        }
         Ok(RootPlan {
             actions,
             local_tree,
@@ -1733,11 +1743,11 @@ impl SyncEngine {
             tracing::debug!(root_index, "root suspended — skipping targeted change");
             return Ok(false);
         }
-        let db_count = state::count_for_root(&self.pool, root_index).await?;
         let RootFilter::Ready(local_filter) = self.root_filter(root_index, Side::Local).await?
         else {
             return Ok(false);
         };
+        let db_count = count_expecting_content(&self.pool, root_index, &local_filter).await?;
         let has_content = root_has_content_at(base_path, &local_filter, self.charset()).await;
         match reconciler::evaluate_root_guard(db_count, false, has_content, root.direction()) {
             // Only the full pass warns: events would fill the log.
@@ -1807,10 +1817,23 @@ impl SyncEngine {
         action: &SyncAction,
         remote: Option<&RemoteEntry>,
     ) -> Result<bool> {
-        if matches!(action, SyncAction::DeleteRemote { .. })
-            && !self.targeted_guard(root_index).await?
-        {
-            return Ok(false);
+        if let SyncAction::DeleteRemote { relative_path, .. } = action {
+            if !self.targeted_guard(root_index).await? {
+                return Ok(false);
+            }
+            // The gate also passes for an empty folder of a root that tracks
+            // no more than the way to its filter file.
+            let RootFilter::Ready(filter) = self.root_filter(root_index, Side::Local).await? else {
+                return Ok(false);
+            };
+            let base_path = &self.config.sync[root_index as usize].local_path;
+            if !root_has_content_at(base_path, &filter, self.charset()).await {
+                tracing::info!(
+                    path = %relative_path,
+                    "kept on Box: the local folder is empty (file system not mounted?)"
+                );
+                return Ok(false);
+            }
         }
         if !self.config.sync[root_index as usize].is_upload_only() {
             return Ok(true);
@@ -2667,7 +2690,7 @@ impl SyncEngine {
             filter: &filter,
             charset: self.charset(),
             expects_content: AtomicBool::new(
-                state::count_for_root(&self.pool, root_index).await? > 0
+                count_expecting_content(&self.pool, root_index, &filter).await? > 0
                     || root_has_content_at(base_path, &filter, self.charset()).await,
             ),
             leaving,
@@ -2881,7 +2904,10 @@ impl SyncEngine {
 
         // After the look at the files: a share unmounted meanwhile shows here.
         let has_content = root_has_content_at(&root.local_path, &filter, self.charset()).await;
-        let tracked = entries.len() as u64;
+        let tracked = entries
+            .iter()
+            .filter(|e| row_expects_content(e, &filter))
+            .count() as u64;
         Ok(
             match reconciler::evaluate_root_guard(tracked, false, has_content, root.direction()) {
                 reconciler::RootGuard::Ok => MissingCheck::Acceptable(missing),
@@ -3359,6 +3385,32 @@ pub(crate) struct LocalWalk {
     unreadable: HashSet<String>,
 }
 
+/// Whether a row shows that its root had content, which must still be there.
+/// Not so the row of a folder on the way to the filter file: such a folder with
+/// control files only is no content on the disk either ([`root_has_content_at`]).
+fn row_expects_content(row: &SyncEntry, filter: &PathFilter) -> bool {
+    row.entry_type != "folder" || !filter.leads_to_control_file(&row.relative_path)
+}
+
+/// How many rows of a root expect content. Every check for a vanished root
+/// takes the number from here or asks [`row_expects_content`].
+async fn count_expecting_content(
+    pool: &SqlitePool,
+    root_index: i64,
+    filter: &PathFilter,
+) -> Result<u64> {
+    let mut count = state::count_for_root(pool, root_index).await?;
+    for folder in filter.control_folders() {
+        if let Some(row) = state::get_by_path(pool, root_index, folder).await?
+            && row.trashed_at.is_none()
+            && !row_expects_content(&row, filter)
+        {
+            count = count.saturating_sub(1);
+        }
+    }
+    Ok(count)
+}
+
 /// Whether the walk of a root may lead to Box deletes: it found something, and
 /// the folder still has content (`has_content`, probed after the walk). The
 /// first catches an unmount before the walk, the second one during it.
@@ -3402,10 +3454,9 @@ impl RootProbe<'_> {
             return Ok(());
         }
         let rows = state::get_all_for_root(pool, root_index).await?;
-        if rows
-            .iter()
-            .any(|e| !self.leaving.contains(&e.relative_path))
-        {
+        if rows.iter().any(|e| {
+            row_expects_content(e, self.filter) && !self.leaving.contains(&e.relative_path)
+        }) {
             return Err(RootVanished.into());
         }
         Ok(())
@@ -5777,6 +5828,211 @@ mod guard_tests {
         *engine.client.test_content.lock().unwrap() = Some(Box::new(|_| b"x".to_vec()));
         engine.sync_root(0).await.unwrap();
         assert!(p.join("share/x.txt").is_file());
+    }
+
+    /// A two-way root with its filter file in "share", which is on Box ("fs")
+    /// and tracked. Every download gives "x".
+    struct FilterInShare {
+        root: tempfile::TempDir,
+        _tokens: tempfile::TempDir,
+        engine: SyncEngine,
+    }
+
+    impl FilterInShare {
+        async fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let tokens = tempfile::tempdir().unwrap();
+            let pool = mem_pool().await;
+            let engine = sub_filter_engine(root.path(), tokens.path(), pool.clone());
+            confirm_all(&pool, root.path()).await;
+            engine.prepare_filters().await.unwrap();
+            *engine.client.test_writes.lock().unwrap() = Some(Vec::new());
+            let f = Self {
+                root,
+                _tokens: tokens,
+                engine,
+            };
+            let mut share = folder_entry("share");
+            share.box_id = Some("fs".into());
+            state::upsert(&f.engine.pool, &share).await.unwrap();
+            f.box_share_holds(&[]);
+            f
+        }
+
+        fn box_share_holds(&self, names: &[&str]) {
+            let item = |name: &&str| {
+                let mut item = box_item("file", name);
+                (item.id, item.sha1) = (name.to_string(), Some("new".into()));
+                item
+            };
+            let client = &self.engine.client;
+            let top = self.engine.config.sync[0].box_folder_id.clone();
+            *client.test_folders.lock().unwrap() = Some(
+                [
+                    (top, vec![box_folder("fs", "share")]),
+                    ("fs".into(), names.iter().map(item).collect()),
+                ]
+                .into(),
+            );
+            let info = |name: &&str| {
+                let info = serde_json::json!({
+                    "id": name, "name": name, "size": 1, "sha1": "new", "parent": {"id": "fs"}
+                });
+                (name.to_string(), serde_json::from_value(info).unwrap())
+            };
+            *client.test_files.lock().unwrap() = Some(names.iter().map(info).collect());
+            let share = serde_json::json!({"id": "fs", "name": "share"});
+            *client.test_folder_info.lock().unwrap() =
+                Some([("fs".into(), serde_json::from_value(share).unwrap())].into());
+        }
+
+        fn downloads_work(&self, work: bool) {
+            *self.engine.client.test_content.lock().unwrap() = work
+                .then(|| -> crate::box_api::client::TestContent { Box::new(|_| b"x".to_vec()) });
+        }
+
+        /// Track "share/x.txt", which is on the disk.
+        async fn track_x(&self) {
+            let file = self.root.path().join("share/x.txt");
+            std::fs::write(&file, b"x").unwrap();
+            let mut x = entry("share/x.txt");
+            x.box_id = Some("x.txt".into());
+            x.remote_sha1 = Some("new".into());
+            x.local_sha1 = Some(crate::util::hash::compute_sha1(&file).await.unwrap());
+            state::upsert(&self.engine.pool, &x).await.unwrap();
+        }
+
+        async fn suspended(&self) -> bool {
+            state::is_suspended(&self.engine.pool, 0).await.unwrap()
+        }
+
+        fn box_writes(&self) -> Vec<String> {
+            let mut writes = self.engine.client.test_writes.lock().unwrap();
+            std::mem::take(writes.as_mut().unwrap())
+        }
+    }
+
+    /// Only the folder of the filter file is left of a root, on the disk and
+    /// in the DB. That is a healthy root without files.
+    #[tokio::test]
+    async fn root_with_only_the_filter_folder_left_keeps_syncing() {
+        for by_event in [false, true] {
+            let f = FilterInShare::new().await;
+            f.downloads_work(true);
+            f.track_x().await;
+            f.engine.sync_root(0).await.unwrap();
+            assert!(!f.root.path().join("share/x.txt").exists());
+
+            f.box_share_holds(&["y.txt"]);
+            if by_event {
+                let ev = super::RemoteEvent {
+                    event_type: "ITEM_UPLOAD".into(),
+                    box_id: Some("y.txt".into()),
+                    name: Some("y.txt".into()),
+                    parent_id: Some("fs".into()),
+                };
+                f.engine.sync_remote_change(0, &ev).await.unwrap();
+            } else {
+                f.engine.sync_root(0).await.unwrap();
+            }
+            assert!(!f.suspended().await, "by event: {by_event}");
+            assert!(f.root.path().join("share/y.txt").is_file());
+            assert!(f.box_writes().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn first_sync_goes_on_after_a_failed_download_next_to_the_filter_file() {
+        let f = FilterInShare::new().await;
+        f.box_share_holds(&["y.txt"]);
+        f.downloads_work(false);
+        f.engine.sync_root(0).await.unwrap();
+        assert!(!f.root.path().join("share/y.txt").exists());
+
+        f.downloads_work(true);
+        f.engine.sync_root(0).await.unwrap();
+        assert!(!f.suspended().await);
+        assert!(f.root.path().join("share/y.txt").is_file());
+    }
+
+    /// An earlier version suspended such a root; a plain resume is enough.
+    #[tokio::test]
+    async fn resumed_root_with_only_the_filter_folder_stays_resumed() {
+        let f = FilterInShare::new().await;
+        state::suspend(&f.engine.pool, 0, "empty").await.unwrap();
+        let out = f.engine.resume_root(0).await.unwrap();
+        assert!(matches!(out, super::ResumeOutcome::Resumed));
+        f.engine.sync_root(0).await.unwrap();
+        assert!(!f.suspended().await);
+    }
+
+    /// The filter file comes back into a root that holds and tracks nothing
+    /// but its folder.
+    #[tokio::test]
+    async fn filter_file_returns_when_only_its_folder_is_tracked() {
+        let f = FilterInShare::new().await;
+        let file = f.root.path().join("share/boxyncd-filter.txt");
+        std::fs::remove_file(&file).unwrap();
+        f.engine.prepare_filters().await.unwrap();
+        assert!(file.is_file());
+    }
+
+    /// A file deleted on Box and, after the plan was made, by the user too.
+    #[tokio::test]
+    async fn last_file_gone_on_both_sides_leaves_the_filter_folder() {
+        let f = FilterInShare::new().await;
+        f.track_x().await;
+        let x = "share/x.txt";
+        std::fs::remove_file(f.root.path().join(x)).unwrap();
+        let action = super::SyncAction::DeleteLocal {
+            relative_path: x.into(),
+        };
+        f.engine
+            .execute_single_action(0, &action, f.root.path(), None, None)
+            .await
+            .unwrap();
+        let row = state::get_by_path(&f.engine.pool, 0, x).await.unwrap();
+        assert!(row.is_none());
+    }
+
+    /// The share with the filter file is not mounted. Its folder stays on Box,
+    /// although nothing else is tracked that would suspend the root.
+    #[tokio::test]
+    async fn unmounted_root_keeps_the_filter_folder_on_box() {
+        for by_event in [false, true] {
+            let f = FilterInShare::new().await;
+            std::fs::remove_dir_all(f.root.path().join("share")).unwrap();
+            if by_event {
+                f.engine.sync_local_change(0, "share").await.unwrap();
+            } else {
+                f.engine.sync_root(0).await.unwrap();
+            }
+            assert_eq!(f.box_writes(), Vec::<String>::new(), "by event: {by_event}");
+        }
+    }
+
+    /// Any other row still makes an empty folder a vanished one.
+    #[tokio::test]
+    async fn other_rows_still_suspend_a_root_with_a_filter_folder() {
+        for (path, is_folder) in [("share/x.txt", false), ("other", true), ("share/sub", true)] {
+            for by_event in [false, true] {
+                let f = FilterInShare::new().await;
+                let mut row = if is_folder {
+                    folder_entry(path)
+                } else {
+                    entry(path)
+                };
+                row.box_id = Some("o".into());
+                state::upsert(&f.engine.pool, &row).await.unwrap();
+                if by_event {
+                    f.engine.sync_local_change(0, path).await.unwrap();
+                } else {
+                    f.engine.sync_root(0).await.unwrap();
+                }
+                assert!(f.suspended().await, "{path}, by event: {by_event}");
+                assert!(f.box_writes().is_empty());
+            }
+        }
     }
 
     /// The first sync of a root starts with an empty or missing folder.

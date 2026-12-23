@@ -382,6 +382,14 @@ impl PathFilter {
         self.control_files.iter().any(|c| c.starts_with(&prefix))
     }
 
+    /// The folders on the way to the filter file and its report.
+    pub fn control_folders(&self) -> std::collections::BTreeSet<&str> {
+        self.control_files
+            .iter()
+            .flat_map(|c| c.match_indices('/').map(|(end, _)| &c[..end]))
+            .collect()
+    }
+
     pub fn verdict(&self, path: &str, is_dir: bool) -> Verdict {
         if self.is_control_file(path) || self.fixed_excludes.any_match(path) {
             return Verdict::Skip;
