@@ -473,7 +473,14 @@ fn check_local_overlaps(roots: &[SyncRoot]) -> Result<()> {
 
 /// `path` with the symbolic links in its existing part resolved. In the rest,
 /// such as a folder that is not mounted yet, only `..` is resolved.
+///
+/// Two rounds: in `missing/../link/x` the first one stops at `missing` and
+/// gives `link/x`, where `link` exists and still has to be resolved.
 fn resolve_existing(path: &Path) -> PathBuf {
+    resolve_once(&resolve_once(path))
+}
+
+fn resolve_once(path: &Path) -> PathBuf {
     path.ancestors()
         .find_map(|existing| {
             let rest = path.strip_prefix(existing).ok()?;
@@ -623,7 +630,7 @@ mod tests {
         let link = dir.path().join("link");
         std::fs::create_dir_all(real.join("lib")).unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
-        for below in ["lib", "not-there-yet"] {
+        for below in ["lib", "not-there-yet", "../missing/../link/lib"] {
             let err = overlap_check(&[(&link.join(below), "upload"), (&real, "both")]);
             assert!(err.is_err(), "{below}");
         }
