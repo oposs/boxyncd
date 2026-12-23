@@ -134,7 +134,11 @@ fn local_path_with(
     let mut resolving = true;
     for part in relative.split('/').filter(|p| !p.is_empty()) {
         let utf8 = cur.join(part);
-        if resolving && stat(&utf8).is_err_and(|e| means_absent(&e)) {
+        // A name the file system refuses, such as one that is too long in UTF-8,
+        // is not on the disk in that form, but the shorter legacy one may be.
+        let no_utf8 =
+            |e: std::io::Error| means_absent(&e) || e.kind() == std::io::ErrorKind::InvalidFilename;
+        if resolving && stat(&utf8).is_err_and(no_utf8) {
             if let Some(bytes) = charset.encode(part)
                 && bytes.as_slice() != part.as_bytes()
             {
@@ -267,6 +271,22 @@ mod tests {
 
         let p = local_path(dir.path(), "Müller/Grüße.txt", LegacyCharset::Latin1);
         assert_eq!(p, legacy_file);
+    }
+
+    /// 200 bytes in Latin-1 are 400 bytes in UTF-8, more than a name may have.
+    #[test]
+    fn local_path_finds_a_legacy_name_too_long_in_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join(OsStr::from_bytes(&[0xfc; 200]));
+        std::fs::write(&legacy, b"x").unwrap();
+        let key = "\u{fc}".repeat(200);
+        assert_eq!(local_path(dir.path(), &key, LegacyCharset::Latin1), legacy);
+
+        std::fs::remove_file(&legacy).unwrap();
+        assert_eq!(
+            local_path(dir.path(), &key, LegacyCharset::Latin1),
+            dir.path().join(&key)
+        );
     }
 
     #[test]
