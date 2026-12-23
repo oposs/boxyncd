@@ -2755,7 +2755,15 @@ impl SyncEngine {
         let root = &self.config.sync[root_index as usize];
         let base_path = &root.local_path;
         let entries = state::get_all_for_root(&self.pool, root_index).await?;
-        let missing = missing_tracked_paths(base_path, &entries, self.charset()).await;
+        let missing = if root.is_upload_only() {
+            paths_without_local_item(base_path, &entries, self.charset())
+                .await
+                .map_err(|(path, e)| {
+                    anyhow::anyhow!("cannot tell whether {path} is missing: {e}")
+                })?
+        } else {
+            missing_tracked_paths(base_path, &entries, self.charset()).await
+        };
         if !missing.is_empty() {
             return Ok(ResumeOutcome::RefusedMissing(missing));
         }
@@ -2789,17 +2797,11 @@ impl SyncEngine {
             return Ok(MissingCheck::FilterWaiting);
         };
 
-        let mut missing = Vec::new();
-        for entry in &entries {
-            let rel = &entry.relative_path;
-            let full = sync_path::local_path(&root.local_path, rel, self.charset());
-            match tokio::fs::symlink_metadata(&full).await {
-                Ok(_) => {}
-                Err(e) if means_absent(&e) => missing.push(rel.clone()),
-                Err(e) => return Ok(MissingCheck::Unreadable(rel.clone(), e.to_string())),
-            }
-        }
-        missing.sort();
+        let missing =
+            match paths_without_local_item(&root.local_path, &entries, self.charset()).await {
+                Ok(missing) => missing,
+                Err((path, e)) => return Ok(MissingCheck::Unreadable(path, e.to_string())),
+            };
 
         // After the look at the files: a share unmounted meanwhile shows here.
         let has_content = root_has_content_at(&root.local_path, &filter, self.charset()).await;
@@ -3201,6 +3203,41 @@ async fn missing_tracked_paths(
     }
     missing.sort();
     missing
+}
+
+/// Tracked paths of an upload-only root whose item the local walk would not
+/// find, so that the next full pass deletes them on Box. The walk does not
+/// follow symbolic links: when folder "d" was replaced by a link, "d/a.txt"
+/// can still be opened, but counts as missing here. So does a path that holds
+/// a folder instead of the tracked file, or the other way round.
+///
+/// Fails with the path and the error when that cannot be told for one of them.
+async fn paths_without_local_item(
+    base_path: &Path,
+    entries: &[SyncEntry],
+    charset: sync_path::LegacyCharset,
+) -> std::result::Result<Vec<String>, (String, std::io::Error)> {
+    let mut missing = Vec::new();
+    for entry in entries {
+        let rel = &entry.relative_path;
+        let folders = rel.match_indices('/').map(|(end, _)| (&rel[..end], true));
+        let item = (rel.as_str(), entry.entry_type == "folder");
+        for (path, is_dir) in folders.chain([item]) {
+            let full = sync_path::local_path(base_path, path, charset);
+            let found = match tokio::fs::symlink_metadata(&full).await {
+                Ok(meta) if is_dir => meta.is_dir(),
+                Ok(meta) => meta.is_file(),
+                Err(e) if means_absent(&e) => false,
+                Err(e) => return Err((rel.clone(), e)),
+            };
+            if !found {
+                missing.push(rel.clone());
+                break;
+            }
+        }
+    }
+    missing.sort();
+    Ok(missing)
 }
 
 /// Tracked FILES that exist locally but whose content differs from the baseline
@@ -5508,14 +5545,30 @@ mod guard_tests {
             MissingCheck::Acceptable(vec!["gone.txt".into()])
         );
 
+        // The walk skips a link, and with it everything behind it.
+        std::fs::rename(p.join("d"), tokens.path().join("d")).unwrap();
+        std::os::unix::fs::symlink(tokens.path().join("d"), p.join("d")).unwrap();
+        std::fs::write(p.join("b.txt"), b"b").unwrap();
+        assert_eq!(
+            check(&engine).await,
+            MissingCheck::Acceptable(vec!["d/a.txt".into(), "gone.txt".into()])
+        );
+        std::fs::remove_file(p.join("b.txt")).unwrap();
+        std::fs::remove_file(p.join("d")).unwrap();
+        std::fs::rename(tokens.path().join("d"), p.join("d")).unwrap();
+
         let locked = make_unreadable(&p.join("d"));
         let unreadable = check(&engine).await;
+        let resumed = engine.resume_root(0).await;
         std::fs::set_permissions(p.join("d"), std::fs::Permissions::from_mode(0o755)).unwrap();
         if locked {
             assert!(
                 matches!(&unreadable, MissingCheck::Unreadable(path, _) if path == "d/a.txt"),
                 "{unreadable:?}"
             );
+            let error = resumed.unwrap_err().to_string();
+            assert!(error.contains("whether d/a.txt is missing"), "{error}");
+            assert!(state::is_suspended(&pool, 0).await.unwrap());
         }
 
         engine.config.sync[0].filter_file = Some("f.txt".into());

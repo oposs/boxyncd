@@ -130,9 +130,30 @@ pub fn local_path(base: &Path, relative: &str, charset: LegacyCharset) -> PathBu
     cur
 }
 
+/// A path as one word for a POSIX shell, for commands that a user copies.
+pub fn shell_quote(path: &str) -> String {
+    let safe = |c: char| c.is_ascii_alphanumeric() || "/._-+:,@%=".contains(c);
+    if !path.is_empty() && path.chars().all(safe) {
+        return path.to_string();
+    }
+    format!("'{}'", path.replace('\'', r"'\''"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_quote_quotes_all_but_safe_characters() {
+        for safe in ["/srv/a-b_c.d", "7"] {
+            assert_eq!(shell_quote(safe), safe);
+        }
+        for unsafe_path in ["", "/a b", "/a&b", "/a;b", "/a*", "~/a", "/a\\b", "/Tür"] {
+            assert_eq!(shell_quote(unsafe_path), format!("'{unsafe_path}'"));
+        }
+        assert_eq!(shell_quote("/it's"), r"'/it'\''s'");
+    }
+
     #[test]
     fn relative_path_decodes_latin1_name() {
         let base = Path::new("/srv/sync");

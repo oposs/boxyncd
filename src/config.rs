@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
+use crate::util::path::shell_quote;
 use crate::util::rules::{Rule, parse_rule_line};
 
 /// Built-in Box app credentials, injected at compile time via environment variables.
@@ -49,7 +50,7 @@ impl Config {
     /// config: with `-c <path>` when the config is not at the default place.
     pub fn cli_prefix(&self) -> String {
         match &self.config_path {
-            Some(p) => format!("boxyncd -c {}", p.display()),
+            Some(p) => format!("boxyncd -c {}", shell_quote(&p.to_string_lossy())),
             None => "boxyncd".to_string(),
         }
     }
@@ -829,5 +830,7 @@ mod tests {
         assert_eq!(cfg.cli_prefix(), "boxyncd");
         cfg.config_path = Some(PathBuf::from("/opt/boxyncd/config.toml"));
         assert_eq!(cfg.cli_prefix(), "boxyncd -c /opt/boxyncd/config.toml");
+        cfg.config_path = Some(PathBuf::from("/opt/box sync/config.toml"));
+        assert_eq!(cfg.cli_prefix(), "boxyncd -c '/opt/box sync/config.toml'");
     }
 }

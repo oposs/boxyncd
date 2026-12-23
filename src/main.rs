@@ -5,6 +5,8 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use sqlx::Row;
 
+use util::path::shell_quote;
+
 mod auth;
 mod box_api;
 mod config;
@@ -1150,6 +1152,9 @@ async fn run_resume(
         match result {
             Ok(sync::ResumeReport::Resumed) => {
                 println!("resumed: {path}");
+                if let Some(notice) = trash_notice(&cfg.sync[idx as usize]) {
+                    println!("  {notice}");
+                }
                 if let Err(e) = engine.sync_one_root(idx).await {
                     eprintln!("  warning: sync after resume failed: {e}");
                 }
@@ -1188,12 +1193,11 @@ async fn accept_missing(
     root_index: i64,
 ) -> Result<sync::ResumeReport> {
     use sync::MissingCheck;
-    let cli = cfg.cli_prefix();
     let missing = match engine.check_missing(root_index).await? {
         MissingCheck::Acceptable(missing) => missing,
         MissingCheck::TwoWay => anyhow::bail!(
-            "--accept-missing works only for an upload-only root; \
-             use `{cli} resume --from-box`"
+            "--accept-missing works only for an upload-only root; use `{}`",
+            from_box_command(cfg, Some(&cfg.sync[root_index as usize]))
         ),
         MissingCheck::NotSuspended => anyhow::bail!("the root is not suspended"),
         MissingCheck::FilterWaiting => {
@@ -1215,14 +1219,32 @@ async fn accept_missing(
 fn accepted_text(cfg: &config::Config, root_index: usize, missing: &[String]) -> String {
     let path = cfg.sync[root_index].local_path.display();
     if missing.is_empty() {
-        return format!("{path}: no tracked file is missing, nothing to delete on Box");
+        return format!("{path}: no tracked path is missing");
     }
     let mut text = format!(
-        "{path}: {} tracked file(s) missing locally will be deleted on Box:",
+        "{path}: {} tracked path(s) missing locally count as deleted. \
+         The sync that follows deletes those inside the rules on Box:",
         missing.len()
     );
     push_first_paths(&mut text, "delete", missing);
     text
+}
+
+/// What the sync after a resume moves to the Box trash besides the tracked
+/// paths, for an upload-only root.
+fn trash_notice(root: &config::SyncRoot) -> Option<String> {
+    if !root.is_upload_only() {
+        return None;
+    }
+    let left_out = if root.filter_file.is_some() {
+        ", and those that the rules leave out"
+    } else {
+        ""
+    };
+    Some(format!(
+        "in the sync that follows, Box items inside the rules that do not exist locally \
+         go to the Box trash{left_out}"
+    ))
 }
 
 /// Append the first ten `paths`, one per line after `label`, and say when
@@ -1239,16 +1261,23 @@ fn push_first_paths(text: &mut String, label: &str, paths: &[String]) {
 
 /// The command that accepts the missing files of this root as deleted.
 fn accept_missing_command(cfg: &config::Config, root: &config::SyncRoot) -> String {
-    let path = root.local_path.display().to_string();
-    let quote = if path.contains(char::is_whitespace) {
-        "'"
-    } else {
-        ""
-    };
     format!(
-        "{} resume --accept-missing {quote}{path}{quote}",
-        cfg.cli_prefix()
+        "{} resume --accept-missing {}",
+        cfg.cli_prefix(),
+        shell_quote(&root.local_path.to_string_lossy())
     )
+}
+
+/// The command that downloads the missing files of this root again. Without
+/// a path it does so for every suspended root, so that form is only for a
+/// root that is no longer in the config.
+fn from_box_command(cfg: &config::Config, root: Option<&config::SyncRoot>) -> String {
+    let mut command = format!("{} resume --from-box", cfg.cli_prefix());
+    if let Some(root) = root {
+        command.push(' ');
+        command.push_str(&shell_quote(&root.local_path.to_string_lossy()));
+    }
+    command
 }
 
 /// Why `resume` refuses a root whose tracked paths are `missing` locally. For
@@ -1256,17 +1285,20 @@ fn accept_missing_command(cfg: &config::Config, root: &config::SyncRoot) -> Stri
 /// judge whether they may be deleted on Box.
 fn missing_refusal(cfg: &config::Config, root_index: usize, missing: &[String]) -> String {
     let root = &cfg.sync[root_index];
-    let from_box = if root.is_upload_only() {
+    let advice = if root.is_upload_only() {
         format!(
-            ", or use `{}` to delete the missing files on Box",
+            "Check that every file system below the root is mounted and restore the folder \
+             fully, or use `{}` to delete the missing files on Box.",
             accept_missing_command(cfg, root)
         )
     } else {
-        format!(", or use `{} resume --from-box`", cfg.cli_prefix())
+        format!(
+            "Restore the folder fully, or use `{}`.",
+            from_box_command(cfg, Some(root))
+        )
     };
     let mut text = format!(
-        "refused: {} — {} tracked file(s) still missing locally. \
-         Restore the folder fully{from_box}.",
+        "refused: {} — {} tracked file(s) still missing locally. {advice}",
         root.local_path.display(),
         missing.len()
     );
@@ -1281,7 +1313,7 @@ fn resume_commands(cfg: &config::Config, root_index: usize) -> String {
     let cli = cfg.cli_prefix();
     let other = match cfg.sync.get(root_index) {
         Some(root) if root.is_upload_only() => accept_missing_command(cfg, root),
-        _ => format!("{cli} resume --from-box"),
+        root => from_box_command(cfg, root),
     };
     format!("{cli} resume   (or: {other})")
 }
@@ -1375,15 +1407,15 @@ mod tests {
         assert_eq!(
             missing_refusal(&cfg, 0, &missing),
             "refused: /b — 12 tracked file(s) still missing locally. \
-             Restore the folder fully, or use `boxyncd resume --from-box`."
+             Restore the folder fully, or use `boxyncd resume --from-box /b`."
         );
         let text = missing_refusal(&cfg, 1, &missing);
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(
             lines[0],
             "refused: /u — 12 tracked file(s) still missing locally. \
-             Restore the folder fully, or use `boxyncd resume --accept-missing /u` \
-             to delete the missing files on Box."
+             Check that every file system below the root is mounted and restore the folder \
+             fully, or use `boxyncd resume --accept-missing /u` to delete the missing files on Box."
         );
         assert_eq!(lines[1], "  missing: d/10.txt");
         assert_eq!(lines[10], "  missing: d/19.txt");
@@ -1399,7 +1431,7 @@ mod tests {
         let mut cfg = both_directions();
         assert_eq!(
             resume_commands(&cfg, 0),
-            "boxyncd resume   (or: boxyncd resume --from-box)"
+            "boxyncd resume   (or: boxyncd resume --from-box /b)"
         );
         assert_eq!(
             resume_commands(&cfg, 1),
@@ -1407,8 +1439,13 @@ mod tests {
         );
         cfg.sync[1].local_path = "/u v".into();
         assert!(resume_commands(&cfg, 1).ends_with("--accept-missing '/u v')"));
+        cfg.sync[1].local_path = "/u$(v)'s".into();
+        assert!(resume_commands(&cfg, 1).ends_with(r"--accept-missing '/u$(v)'\''s')"));
         // Suspended, but no longer in the config.
-        assert_eq!(resume_commands(&cfg, 0), resume_commands(&cfg, 7));
+        assert_eq!(
+            resume_commands(&cfg, 7),
+            "boxyncd resume   (or: boxyncd resume --from-box)"
+        );
     }
 
     #[tokio::test]
@@ -1472,11 +1509,28 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(
             lines[0],
-            "/u: 12 tracked file(s) missing locally will be deleted on Box:"
+            "/u: 12 tracked path(s) missing locally count as deleted. \
+             The sync that follows deletes those inside the rules on Box:"
         );
         assert_eq!(lines[1], "  delete: d/10.txt");
         assert_eq!(lines[10..], ["  delete: d/19.txt", "  ... 10 of 12 shown"]);
-        assert!(accepted_text(&cfg, 1, &[]).contains("no tracked file is missing"));
+        let text = accepted_text(&cfg, 1, &[]);
+        assert!(text.contains("no tracked path is missing"), "{text}");
+        assert!(
+            !text.contains("nothing"),
+            "the sync may still delete: {text}"
+        );
+    }
+
+    #[test]
+    fn resume_of_an_upload_only_root_warns_about_box_only_items() {
+        let mut cfg = both_directions();
+        assert_eq!(trash_notice(&cfg.sync[0]), None);
+        let notice = trash_notice(&cfg.sync[1]).unwrap();
+        assert!(notice.ends_with("go to the Box trash"), "{notice}");
+        cfg.sync[1].filter_file = Some("f.txt".into());
+        let notice = trash_notice(&cfg.sync[1]).unwrap();
+        assert!(notice.ends_with("that the rules leave out"), "{notice}");
     }
 
     /// A suspended root on Box folder 1 that tracks "keep.txt" and
@@ -1484,6 +1538,15 @@ mod tests {
     /// Returns the exit status of `resume --accept-missing`, the changes made
     /// on Box, and whether the root is still suspended.
     async fn run_accept_missing(
+        direction: &str,
+        prepare: impl FnOnce(&std::path::Path),
+    ) -> (i32, Vec<String>, bool) {
+        run_resume_mode(ResumeMode::AcceptMissing, direction, prepare).await
+    }
+
+    /// Like `run_accept_missing`, for any mode.
+    async fn run_resume_mode(
+        mode: ResumeMode,
         direction: &str,
         prepare: impl FnOnce(&std::path::Path),
     ) -> (i32, Vec<String>, bool) {
@@ -1546,7 +1609,7 @@ mod tests {
         *client.test_writes.lock().unwrap() = Some(Vec::new());
         let engine = sync::SyncEngine::new(pool.clone(), client.clone(), cfg.clone());
 
-        let exit = run_resume(&engine, &pool, &cfg, Some("0"), ResumeMode::AcceptMissing).await;
+        let exit = run_resume(&engine, &pool, &cfg, Some("0"), mode).await;
         let writes = client.test_writes.lock().unwrap().take().unwrap();
         let suspended = sync::state::is_suspended(&pool, 0).await.unwrap();
         (exit, writes, suspended)
@@ -1558,6 +1621,31 @@ mod tests {
     async fn accept_missing_deletes_on_box_and_releases_the_root() {
         let result = run_accept_missing(UPLOAD, |_| {}).await;
         assert_eq!(result, (0, vec!["delete file g".into()], false));
+    }
+
+    /// The sync does not follow symbolic links, so what is behind one gets
+    /// deleted on Box; neither does it take a folder for the tracked file.
+    #[tokio::test]
+    async fn plain_resume_of_an_upload_only_root_needs_the_tracked_items() {
+        let restore =
+            |root: &std::path::Path| std::fs::write(root.join("d/gone.txt"), b"k").unwrap();
+        let link = |root: &std::path::Path| {
+            restore(root);
+            let elsewhere = root.with_file_name("elsewhere");
+            std::fs::rename(root.join("d"), &elsewhere).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, root.join("d")).unwrap();
+        };
+        let folder = |root: &std::path::Path| std::fs::create_dir(root.join("d/gone.txt")).unwrap();
+        let resume = ResumeMode::Restored;
+
+        let refused = (1, Vec::new(), true);
+        assert_eq!(run_resume_mode(resume, UPLOAD, link).await, refused);
+        assert_eq!(run_resume_mode(resume, UPLOAD, folder).await, refused);
+        let (exit, _, suspended) = run_resume_mode(resume, UPLOAD, restore).await;
+        assert_eq!((exit, suspended), (0, false));
+        // A two-way root is checked as before.
+        let (exit, _, suspended) = run_resume_mode(resume, "", link).await;
+        assert_eq!((exit, suspended), (0, false));
     }
 
     #[tokio::test]
