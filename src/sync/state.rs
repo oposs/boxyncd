@@ -485,13 +485,14 @@ pub async fn confirm_filter(
     Ok(())
 }
 
-/// Record what was last reported to the user about the filter file.
+/// Record what was last reported to the user about the filter file. Without
+/// `source_sha256` the report never counts as current and is built again.
 pub async fn record_report(
     pool: &SqlitePool,
     root_index: i64,
     key: Option<&str>,
     source_cnf: Option<&str>,
-    source_sha256: &str,
+    source_sha256: Option<&str>,
     at: &str,
 ) -> Result<()> {
     sqlx::query(
@@ -614,7 +615,7 @@ mod tests {
         confirm_filter(&pool, 0, "rules", "key1", "t")
             .await
             .unwrap();
-        record_report(&pool, 0, Some("key1"), Some("cnf"), "sha", "t")
+        record_report(&pool, 0, Some("key1"), Some("cnf"), Some("sha"), "t")
             .await
             .unwrap();
         let s = bind_filter_state(&pool, 0, "/data/box", "other.txt")
@@ -642,7 +643,7 @@ mod tests {
         bind_filter_state(&pool, 0, "/data/box", "filter.txt")
             .await
             .unwrap();
-        record_report(&pool, 0, Some("k"), Some("cnf"), "sha", "t1")
+        record_report(&pool, 0, Some("k"), Some("cnf"), Some("sha"), "t1")
             .await
             .unwrap();
         let s = get_filter_state(&pool, 0).await.unwrap().unwrap();
@@ -651,7 +652,7 @@ mod tests {
         assert_eq!(s.source_sha256.as_deref(), Some("sha"));
         assert_eq!(s.reported_at.as_deref(), Some("t1"));
 
-        record_report(&pool, 0, None, None, "sha2", "t2")
+        record_report(&pool, 0, None, None, Some("sha2"), "t2")
             .await
             .unwrap();
         let s = get_filter_state(&pool, 0).await.unwrap().unwrap();

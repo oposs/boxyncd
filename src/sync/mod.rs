@@ -24,7 +24,7 @@ use crate::config::{Config, SyncRoot};
 use crate::util::{hash, path as sync_path};
 use filter::{PathFilter, Side, Verdict};
 
-pub use filter_flow::{FILTER_QUIET, FilterScheduler};
+pub use filter_flow::{FILTER_QUIET, FilterScheduler, confirmed_rules};
 use reconciler::{LocalEntry, RemoteEntry, RemoteKind, SkippedRemote, SyncAction};
 pub use remote_watcher::RemoteEvent;
 use state::SyncEntry;
@@ -110,29 +110,17 @@ impl SyncEngine {
 
     /// The filter of a root for one side. Without a filter file this is the
     /// configured include/exclude filter; with one it is only usable once
-    /// confirmed rules are stored for exactly this path and filter file.
+    /// confirmed rules are stored that still count, see `confirmed_rules`.
     /// Read-only, so it is safe on a read-only pool.
     pub(crate) async fn root_filter(&self, root_index: i64, side: Side) -> Result<RootFilter> {
         let root = &self.config.sync[root_index as usize];
         let filter = PathFilter::new(root, side);
-        let Some(filter_file) = root.filter_rel() else {
+        if root.filter_file.is_none() {
             return Ok(RootFilter::Ready(filter));
-        };
+        }
         let confirmed = state::get_filter_state(&self.pool, root_index)
             .await?
-            .filter(|st| {
-                st.local_path == root.local_path.display().to_string()
-                    && st.filter_file == filter_file
-            })
-            .and_then(|st| {
-                let rules = filter::FilterRules::from_normalized(st.confirmed_rules.as_deref()?);
-                // Rules confirmed with a key of another version (a 0.10
-                // daemon still running after the migration) were checked
-                // under the unordered reading and must not apply.
-                (st.confirmed_key.as_deref()
-                    == Some(filter::rules_key(&root.local_path, &rules).as_str()))
-                .then_some(rules)
-            });
+            .and_then(|st| confirmed_rules(root, &st));
         Ok(match confirmed {
             Some(rules) => RootFilter::Ready(filter.with_rules(&rules)),
             None => RootFilter::Waiting,

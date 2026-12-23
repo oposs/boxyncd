@@ -13,7 +13,11 @@ use tokio::io::AsyncWriteExt;
 use super::filter::{self, Activation, FilterRules, ParsedFilter, PathFilter, ReportedKey, Side};
 use super::filter_report::{self, ReportData, ReportInput, ReportStatus};
 use super::state::{self, FilterState};
-use super::{RootFilter, SyncEngine, SyncEntry, control_only_folder};
+use super::{
+    RootFilter, SyncEngine, SyncEntry, control_only_folder, root_has_content_at,
+    trashes_outside_rules,
+};
+use crate::config::SyncRoot;
 
 /// What processing a filter file changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,8 +181,9 @@ impl SyncEngine {
                 &root.local_path,
                 &FilterRules::from_normalized(rules),
                 key,
+                root.direction(),
             ),
-            _ => filter::template_text(&root.local_path),
+            _ => filter::template_text(&root.local_path, root.direction()),
         };
         // create_new: never overwrite a file that appeared meanwhile.
         let file = tokio::fs::OpenOptions::new()
@@ -206,8 +211,8 @@ impl SyncEngine {
     }
 
     /// Read a root's filter file, confirm its rules when the CNF line counts,
-    /// and write the report next to it. Does nothing when the file is
-    /// unchanged since the last report and that report still exists.
+    /// and write the report next to it. Does nothing when the last report is
+    /// still current, see `report_is_current`.
     pub async fn process_filter_file(&self, root_index: i64) -> Result<FilterOutcome> {
         let inactive = FilterOutcome { activated: false };
         let root = &self.config.sync[root_index as usize];
@@ -246,12 +251,6 @@ impl SyncEngine {
             }
         };
         let sha = sha256_hex(&bytes);
-        if st.source_sha256.as_deref() == Some(sha.as_str())
-            && tokio::fs::try_exists(&report_path).await.unwrap_or(false)
-        {
-            return Ok(inactive);
-        }
-
         let parsed = match filter::decode_filter_bytes(&bytes, self.charset()) {
             Ok(text) => filter::parse_filter(&text),
             Err(e) => ParsedFilter {
@@ -261,11 +260,23 @@ impl SyncEngine {
                 old_header: false,
             },
         };
-        let key = filter::rules_key(&root.local_path, &parsed.rules);
+        let key = filter::root_rules_key(root, &parsed.rules);
+        // A file with errors has no key.
+        let current_key = parsed.errors.is_empty().then_some(key.as_str());
+        if report_is_current(
+            st.source_sha256.as_deref(),
+            &sha,
+            tokio::fs::try_exists(&report_path).await.unwrap_or(false),
+            st.reported_key.as_deref(),
+            current_key,
+        ) {
+            return Ok(inactive);
+        }
         let now = Utc::now();
         let activation = filter::decide_activation(&parsed, &key, last_report(&st).as_ref(), now);
 
-        let mut confirmed_key = st.confirmed_key.clone();
+        // A confirmation that no longer counts leaves the root waiting.
+        let mut confirmed_key = confirmed_rules(root, &st).and(st.confirmed_key.clone());
         let activated = activation == Activation::Activate;
         if activated {
             state::confirm_filter(
@@ -298,7 +309,6 @@ impl SyncEngine {
         } else {
             ReportStatus::NotActive
         };
-        let reported_key = (status != ReportStatus::Errors).then_some(key.as_str());
         // After an activation a failing report must not leave the old
         // "NOT ACTIVE" report on disk: write one without the numbers.
         let mut data_error: Option<String> = None;
@@ -318,9 +328,16 @@ impl SyncEngine {
                 Err(e) => return Err(e),
             },
         };
+        // Without the Box side, the report of an upload-only root cannot show
+        // what would be trashed: it carries no key and is built again.
+        let withheld = root.is_upload_only()
+            && current_key.is_some()
+            && !data.as_ref().is_some_and(|d| d.box_reachable);
+        let reported_key = current_key.filter(|_| !withheld);
         {
             let text = filter_report::render(&ReportInput {
                 status,
+                direction: root.direction(),
                 generated_at: now,
                 root: &root.local_path,
                 filter_rel: &filter_rel,
@@ -351,7 +368,7 @@ impl SyncEngine {
             root_index,
             reported_key,
             parsed.cnf.as_deref(),
-            &sha,
+            (!withheld).then_some(sha.as_str()),
             &now.to_rfc3339(),
         )
         .await?;
@@ -398,29 +415,70 @@ impl SyncEngine {
             db.iter().map(|e| (e.relative_path.as_str(), e)).collect();
         let local = self
             .walk_local_tree(&root.local_path, &local_filter, &db_by_path, false)
-            .await?
-            .entries;
-        let remote = match self
-            .walk_remote_tree(&root.box_folder_id, "", &remote_filter, false)
+            .await?;
+        let (remote, skipped) = match self
+            .walk_remote_tree(
+                &root.box_folder_id,
+                "",
+                &remote_filter,
+                trashes_outside_rules(root),
+            )
             .await
         {
-            Ok((r, _, _)) => Some(r),
+            Ok((entries, _, skipped)) => (Some(entries), skipped),
             Err(e) => {
                 tracing::warn!(
                     root = %root.local_path.display(),
                     error = %e,
                     "Box not reachable, the filter report covers the local side only"
                 );
-                None
+                (None, Vec::new())
             }
         };
-        Ok(filter_report::classify(
-            &local,
+        let mut data = filter_report::classify(
+            &local.entries,
             remote.as_deref(),
             &db,
             &local_filter,
-        ))
+            root.direction(),
+            &skipped,
+            &local.unreadable,
+        );
+        // The same check that keeps a sync pass from running.
+        data.waits_for_content = root.is_upload_only()
+            && !root_has_content_at(&root.local_path, &local_filter, self.charset()).await;
+        Ok(data)
     }
+}
+
+/// Whether the last report still describes the filter file and the root's
+/// configuration: nothing changed that gives another key. The keys are
+/// `None` for a file with errors, which has none. A report built without
+/// the Box data it needs stores no `stored_sha` and is never current.
+pub fn report_is_current(
+    stored_sha: Option<&str>,
+    file_sha: &str,
+    report_exists: bool,
+    reported_key: Option<&str>,
+    current_key: Option<&str>,
+) -> bool {
+    report_exists && stored_sha == Some(file_sha) && reported_key == current_key
+}
+
+/// The confirmed filter-file rules of a root, if the confirmation still
+/// counts: it was made for this local path and filter file, and its key is
+/// the one the rules and the root's configuration give now. That leaves out
+/// a key of another version (a 0.10 daemon still running after the
+/// migration, which checked the rules under the unordered reading) and, for
+/// an upload-only root, a changed direction or changed config rules.
+pub fn confirmed_rules(root: &SyncRoot, st: &FilterState) -> Option<FilterRules> {
+    if st.local_path != root.local_path.display().to_string()
+        || root.filter_rel().as_deref() != Some(st.filter_file.as_str())
+    {
+        return None;
+    }
+    let rules = FilterRules::from_normalized(st.confirmed_rules.as_deref()?);
+    (st.confirmed_key.as_deref()? == filter::root_rules_key(root, &rules)).then_some(rules)
 }
 
 /// The key of the last report, if one was written and its time is readable.
@@ -501,9 +559,11 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::config::SyncRoot;
-    use crate::sync::filter::{parse_filter, rules_key};
+    use crate::config::Direction;
+    use crate::sync::SyncAction;
+    use crate::sync::filter::{parse_filter, root_rules_key};
     use crate::sync::guard_tests::{mem_pool, offline_engine_with};
+    use crate::sync::reconciler::RemoteKind;
 
     const FILTER: &str = "boxyncd-filter.txt";
     const REPORT: &str = "boxyncd-filter-report.txt";
@@ -549,7 +609,56 @@ mod tests {
         }
 
         fn key(&self, rules: &str) -> String {
-            rules_key(self.root.path(), &parse_filter(rules).rules)
+            root_rules_key(&self.engine.config.sync[0], &parse_filter(rules).rules)
+        }
+
+        /// An upload-only root with these config rules.
+        async fn upload(rules: &[&str]) -> Fixture {
+            let mut f = Fixture::new(FILTER).await;
+            f.set_direction(Direction::Upload);
+            f.set_config_rules(rules);
+            f
+        }
+
+        fn set_direction(&mut self, direction: Direction) {
+            let value = match direction {
+                Direction::Both => "both",
+                Direction::Upload => "upload",
+            };
+            self.engine.config.sync[0].direction_raw = Some(value.into());
+        }
+
+        fn set_config_rules(&mut self, rules: &[&str]) {
+            self.engine.config.sync[0].rules = Some(rules.iter().map(|s| s.to_string()).collect());
+        }
+
+        /// Let Box answer with these folders: `(folder ID, items)`, an item
+        /// being `(type, ID, name, size)`. The root is folder 1.
+        fn box_has(&self, folders: &[(&str, &[(&str, &str, &str, u64)])]) {
+            let folders = folders
+                .iter()
+                .map(|(id, items)| {
+                    let items = items
+                        .iter()
+                        .map(|(kind, id, name, size)| {
+                            serde_json::from_value(serde_json::json!({
+                                "type": kind, "id": id, "name": name, "size": size, "sha1": "box"
+                            }))
+                            .unwrap()
+                        })
+                        .collect();
+                    (id.to_string(), items)
+                })
+                .collect();
+            *self.engine.client.test_folders.lock().unwrap() = Some(folders);
+        }
+
+        fn box_goes_away(&self) {
+            *self.engine.client.test_folders.lock().unwrap() = None;
+        }
+
+        async fn is_waiting(&self) -> bool {
+            matches!(self.local_filter().await, RootFilter::Waiting)
         }
 
         async fn process(&self) -> bool {
@@ -895,6 +1004,259 @@ mod tests {
         println!("{report}");
         assert!(report.contains("  Projects/plan.pdf"), "{report}");
         assert!(!report.contains("notes.txt"), "{report}");
+    }
+
+    #[test]
+    fn report_is_current_requires_same_key() {
+        let current =
+            |sha, exists, reported, key| report_is_current(sha, "s", exists, reported, key);
+        assert!(current(Some("s"), true, Some("aaaa"), Some("aaaa")));
+        assert!(!current(Some("s"), true, Some("aaaa"), Some("bbbb")));
+        assert!(!current(None, true, Some("aaaa"), Some("aaaa")));
+        assert!(!current(Some("other"), true, Some("aaaa"), Some("aaaa")));
+        assert!(!current(Some("s"), false, Some("aaaa"), Some("aaaa")));
+        // A file with errors has no key, and its report shows none.
+        assert!(current(Some("s"), true, None, None));
+        assert!(!current(Some("s"), true, Some("aaaa"), None));
+        assert!(!current(Some("s"), true, None, Some("aaaa")));
+    }
+
+    #[tokio::test]
+    async fn report_of_a_file_with_errors_is_not_rewritten() {
+        for direction in [Direction::Both, Direction::Upload] {
+            let mut f = Fixture::new(FILTER).await;
+            f.set_direction(direction);
+            f.write(FILTER, "BOGUS\n");
+            assert!(!f.process().await);
+            assert!(f.report().starts_with("STATUS: ERRORS"));
+            f.write(REPORT, "untouched");
+            assert!(!f.process().await);
+            assert_eq!(f.report(), "untouched");
+        }
+    }
+
+    #[tokio::test]
+    async fn config_rules_change_writes_new_report() {
+        let mut f = Fixture::upload(&["INC *"]).await;
+        f.box_has(&[("1", &[])]);
+        f.write("a.txt", "a");
+        let old_key = f.activate("INC *.txt").await;
+        assert!(!f.is_waiting().await);
+        assert!(!f.process().await);
+        assert!(f.report().starts_with("STATUS: ACTIVE"));
+
+        f.set_config_rules(&["INC *", "EXC *.tmp"]);
+        assert!(f.is_waiting().await);
+        let file_before = f.read(FILTER);
+        assert!(!f.process().await);
+        assert_eq!(f.read(FILTER), file_before);
+        let new_key = f.key("INC *.txt");
+        assert_ne!(new_key, old_key);
+        let report = f.report();
+        assert!(report.starts_with("STATUS: NOT ACTIVE"), "{report}");
+        assert!(report.contains(&format!("CNF {new_key}")), "{report}");
+        // The root waits, so nothing goes on with the old confirmation.
+        assert!(
+            report.contains("Nothing is synced until you confirm these rules."),
+            "{report}"
+        );
+        assert!(!report.contains("Syncing continues"), "{report}");
+        assert!(f.is_waiting().await);
+
+        f.write(FILTER, &format!("INC *.txt\nCNF {new_key}\n"));
+        assert!(f.process().await);
+        assert!(!f.is_waiting().await);
+    }
+
+    #[tokio::test]
+    async fn direction_change_needs_a_new_confirmation() {
+        for (from, to) in [
+            (Direction::Both, Direction::Upload),
+            (Direction::Upload, Direction::Both),
+        ] {
+            let mut f = Fixture::new(FILTER).await;
+            f.box_has(&[("1", &[])]);
+            f.set_direction(from);
+            f.write("a.txt", "a");
+            f.activate("INC a.txt").await;
+            assert!(!f.is_waiting().await);
+            f.set_direction(to);
+            assert!(f.is_waiting().await, "{from:?} to {to:?}");
+            assert!(!f.process().await);
+            let report = f.report();
+            assert!(report.starts_with("STATUS: NOT ACTIVE"), "{report}");
+            assert!(report.contains(&f.key("INC a.txt")), "{report}");
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_report_without_box_is_built_again() {
+        let f = Fixture::upload(&["INC *"]).await;
+        f.write("a.txt", "a");
+        f.write(FILTER, "INC a.txt\n");
+        assert!(!f.process().await);
+        let key = f.key("INC a.txt");
+        let report = f.report();
+        assert!(report.contains("Box could not be reached"), "{report}");
+        assert!(!report.contains(&key), "{report}");
+        let st = f.state().await.unwrap();
+        assert_eq!((st.reported_key, st.source_sha256), (None, None));
+
+        // The key is known to somebody, but no report has shown it.
+        f.write(FILTER, &format!("INC a.txt\nCNF {key}\n"));
+        assert!(!f.process().await);
+        assert!(f.is_waiting().await);
+        assert!(f.report().contains("Delete the CNF line"));
+
+        // Box answers again: a report with the key follows by itself, and
+        // the CNF line that was there before it does not count.
+        f.box_has(&[("1", &[])]);
+        assert!(!f.process().await);
+        assert!(f.is_waiting().await);
+        let report = f.report();
+        assert!(report.contains(&format!("CNF {key}")), "{report}");
+        assert!(report.contains("Delete the CNF line"), "{report}");
+
+        // Doing what the report says works.
+        f.write(FILTER, "INC a.txt\n");
+        assert!(!f.process().await);
+        f.write(FILTER, &format!("INC a.txt\nCNF {key}\n"));
+        assert!(f.process().await);
+        assert!(!f.is_waiting().await);
+    }
+
+    #[tokio::test]
+    async fn upload_confirmation_counts_while_box_is_away() {
+        let f = Fixture::upload(&["INC *"]).await;
+        f.box_has(&[("1", &[])]);
+        f.write("a.txt", "a");
+        f.write(FILTER, "INC a.txt\n");
+        assert!(!f.process().await);
+        let key = f.key("INC a.txt");
+        assert!(f.report().contains(&key));
+
+        // The confirmed report had Box data.
+        f.box_goes_away();
+        f.write(FILTER, &format!("INC a.txt\nCNF {key}\n"));
+        assert!(f.process().await);
+        assert!(!f.is_waiting().await);
+        assert!(f.report().starts_with("STATUS: ACTIVE"));
+        assert_eq!(f.state().await.unwrap().source_sha256, None);
+
+        f.box_has(&[("1", &[])]);
+        assert!(!f.process().await);
+        let report = f.report();
+        assert!(report.starts_with("STATUS: ACTIVE"), "{report}");
+        assert!(!report.contains("could not be reached"), "{report}");
+        assert!(!f.is_waiting().await);
+        assert!(f.state().await.unwrap().source_sha256.is_some());
+    }
+
+    #[tokio::test]
+    async fn upload_report_shows_what_a_pass_trashes() {
+        let f = Fixture::upload(&["EXC **", "INC /DAK", "INC /Docs"]).await;
+        std::fs::create_dir(f.path("DAK")).unwrap();
+        f.write("DAK/a.txt", "a");
+        f.box_has(&[
+            (
+                "1",
+                &[
+                    ("folder", "10", "DAK", 0),
+                    ("folder", "20", "Old", 0),
+                    ("file", "3", "top.txt", 100),
+                    ("file", "4", "00-BOXYNCD-ALERT.txt", 7000),
+                ],
+            ),
+            (
+                "10",
+                &[
+                    ("file", "11", "a.txt", 1),
+                    ("file", "12", "extra.txt", 200),
+                    ("file", "13", "x.tmp", 400),
+                    ("web_link", "14", "link", 0),
+                ],
+            ),
+            (
+                "20",
+                &[("folder", "21", "sub", 0), ("file", "22", "b", 800)],
+            ),
+            ("21", &[("file", "23", "c", 1600)]),
+        ]);
+        let key = f.activate("INC **\nEXC *.tmp").await;
+        let report = f.report();
+        let line = |start: &str| {
+            report
+                .lines()
+                .find(|l| l.trim_start().starts_with(start) && l.contains("Box trash"))
+                .unwrap_or_else(|| panic!("no line {start}: {report}"))
+        };
+        assert!(report.starts_with("STATUS: ACTIVE"), "{key}: {report}");
+        assert!(line("Will be moved").contains("6 files   3.0 KiB (3100 bytes)"));
+        assert!(line("DAK").contains("3 files   600 B"));
+        assert!(line("Old").contains("2 files   2.3 KiB (2400 bytes)"));
+        assert!(line("(top level)").contains("1 file    100 B"));
+
+        // The pass that follows moves just these.
+        let actions = f.engine.dry_run().await.remove(0).1.unwrap();
+        let mut trashed: Vec<(&str, RemoteKind)> = actions
+            .iter()
+            .filter_map(|a| match a {
+                SyncAction::TrashRemote {
+                    relative_path,
+                    kind,
+                    ..
+                } => Some((relative_path.as_str(), *kind)),
+                SyncAction::DeleteRemote { relative_path, .. } => {
+                    Some((relative_path.as_str(), RemoteKind::File))
+                }
+                _ => None,
+            })
+            .collect();
+        trashed.sort_by_key(|(p, _)| *p);
+        assert_eq!(
+            trashed,
+            [
+                ("DAK/extra.txt", RemoteKind::File),
+                ("DAK/link", RemoteKind::WebLink),
+                ("DAK/x.tmp", RemoteKind::File),
+                ("Old", RemoteKind::Folder),
+                ("top.txt", RemoteKind::File),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn failing_walk_of_a_skipped_folder_withholds_the_key() {
+        let f = Fixture::upload(&["EXC **", "INC /a.txt"]).await;
+        f.write("a.txt", "a");
+        // The content of folder 20 cannot be listed.
+        f.box_has(&[("1", &[("folder", "20", "Old", 0)])]);
+        f.write(FILTER, "INC **\n");
+        assert!(!f.process().await);
+        let report = f.report();
+        assert!(report.contains("Box could not be reached"), "{report}");
+        assert_eq!(f.state().await.unwrap().reported_key, None);
+
+        // A two-way root does not look into it.
+        let mut f = f;
+        f.set_direction(Direction::Both);
+        assert!(!f.process().await);
+        let report = f.report();
+        assert!(!report.contains("Box could not be reached"), "{report}");
+    }
+
+    #[tokio::test]
+    async fn upload_report_says_when_no_file_matches() {
+        let f = Fixture::upload(&["INC *"]).await;
+        f.box_has(&[("1", &[("file", "2", "b.txt", 5)])]);
+        let hint = "No file or folder here matches these rules";
+        f.write(FILTER, "INC a.txt\n");
+        assert!(!f.process().await);
+        assert!(f.report().contains(hint), "{}", f.report());
+        f.write("a.txt", "a");
+        f.write(FILTER, "# edited\nINC a.txt\n");
+        assert!(!f.process().await);
+        assert!(!f.report().contains(hint), "{}", f.report());
     }
 
     #[test]

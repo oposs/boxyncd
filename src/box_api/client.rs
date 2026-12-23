@@ -14,6 +14,10 @@ const UPLOAD_BASE: &str = "https://upload.box.com/api/2.0";
 pub struct BoxClient {
     http: reqwest::Client,
     token_manager: Arc<TokenManager>,
+    /// Folder listings by folder ID that tests use in place of Box.
+    #[cfg(test)]
+    pub(crate) test_folders:
+        std::sync::Mutex<Option<std::collections::HashMap<String, Vec<super::types::BoxItem>>>>,
 }
 
 impl BoxClient {
@@ -27,6 +31,8 @@ impl BoxClient {
         Self {
             http,
             token_manager,
+            #[cfg(test)]
+            test_folders: std::sync::Mutex::new(None),
         }
     }
 

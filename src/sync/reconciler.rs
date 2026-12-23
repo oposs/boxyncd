@@ -153,7 +153,6 @@ pub struct SkippedRemote {
     pub relative_path: String,
     pub box_id: String,
     pub kind: RemoteKind,
-    #[allow(dead_code)] // the filter report of upload-only roots will sum it up
     pub size: u64,
     /// Left out by the rules, or inside a folder that is; false for a web
     /// link the rules select.
@@ -339,7 +338,7 @@ pub fn reconcile(
 }
 
 /// Whether an ancestor folder of `path` is in `folders`.
-fn in_folder_of(path: &str, folders: &HashSet<&str>) -> bool {
+pub fn in_folder_of(path: &str, folders: &HashSet<&str>) -> bool {
     path.match_indices('/')
         .any(|(i, _)| folders.contains(&path[..i]))
 }

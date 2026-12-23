@@ -830,8 +830,8 @@ async fn print_status(pool: &sqlx::SqlitePool, cfg: &config::Config) -> Result<(
     Ok(())
 }
 
-/// The status line of a root with a filter file. Confirmed rules only count
-/// when they were stored for this local path and filter file.
+/// The status line of a root with a filter file. It is active only while the
+/// confirmation counts, as for the sync itself.
 async fn filter_status_line(
     pool: &sqlx::SqlitePool,
     root: &config::SyncRoot,
@@ -840,9 +840,7 @@ async fn filter_status_line(
 ) -> Result<String> {
     let confirmed = sync::state::get_filter_state(pool, root_index as i64)
         .await?
-        .filter(|st| {
-            st.local_path == root.local_path.display().to_string() && st.filter_file == filter_rel
-        })
+        .filter(|st| sync::confirmed_rules(root, st).is_some())
         .and_then(|st| match (st.confirmed_key, st.confirmed_at) {
             (Some(key), Some(at)) => Some((key, at)),
             _ => None,

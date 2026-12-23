@@ -11,6 +11,14 @@ impl BoxClient {
     /// List all items in a folder, handling pagination automatically.
     /// Returns all files and subfolders (not recursive — one level only).
     pub async fn list_folder_items(&self, folder_id: &str) -> Result<Vec<BoxItem>> {
+        #[cfg(test)]
+        if let Some(folders) = self.test_folders.lock().unwrap().as_ref() {
+            return folders
+                .get(folder_id)
+                .cloned()
+                .with_context(|| format!("no test folder {folder_id}"));
+        }
+
         let mut all_items = Vec::new();
         let mut marker: Option<String> = None;
         let limit = "1000";
