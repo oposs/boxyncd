@@ -175,6 +175,17 @@ fn jitter() -> Duration {
     Duration::from_millis(ms)
 }
 
+/// Read the answer to a DELETE and judge it with [`delete_outcome`].
+pub(crate) async fn delete_response(resp: Response, modified_msg: &str) -> Result<()> {
+    let status = resp.status();
+    let body = if status.is_success() {
+        String::new()
+    } else {
+        resp.text().await.unwrap_or_default()
+    };
+    delete_outcome(status, &body, modified_msg)
+}
+
 /// Judge the answer to a DELETE. `send` hands 409 and 412 back as normal
 /// answers; both mean the item was not deleted.
 pub(crate) fn delete_outcome(status: StatusCode, body: &str, modified_msg: &str) -> Result<()> {

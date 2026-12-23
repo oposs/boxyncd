@@ -95,6 +95,27 @@ pub struct BoxFolder {
     pub parent: Option<FolderMini>,
     #[serde(default)]
     pub item_status: Option<String>,
+    #[serde(default)]
+    pub path_collection: Option<PathCollection>,
+}
+
+/// The folders above an item, from the root folder down to its parent.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PathCollection {
+    pub entries: Vec<FolderMini>,
+}
+
+impl BoxFolder {
+    /// Ids of all folders above this one, outermost first, then its own id.
+    #[allow(dead_code)] // used by upload-only roots
+    pub fn ancestor_ids(&self) -> Vec<String> {
+        self.path_collection
+            .iter()
+            .flat_map(|path| &path.entries)
+            .map(|folder| folder.id.clone())
+            .chain(std::iter::once(self.id.clone()))
+            .collect()
+    }
 }
 
 /// Paginated response from GET /folders/{id}/items.
@@ -309,5 +330,22 @@ impl std::fmt::Display for BoxApiError {
             self.message.as_deref().unwrap_or("unknown"),
             self.code.as_deref().unwrap_or("none"),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_ancestor_ids_from_json() {
+        let folder: BoxFolder = serde_json::from_str(
+            r#"{"id":"3","name":"c","path_collection":{"total_count":2,"entries":[{"type":"folder","id":"0","name":"All Files"},{"type":"folder","id":"1","name":"a"}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(folder.ancestor_ids(), ["0", "1", "3"]);
+
+        let folder: BoxFolder = serde_json::from_str(r#"{"id":"3","name":"c"}"#).unwrap();
+        assert_eq!(folder.ancestor_ids(), ["3"]);
     }
 }

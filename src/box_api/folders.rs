@@ -77,7 +77,10 @@ impl BoxClient {
     pub async fn get_folder_info(&self, folder_id: &str) -> Result<BoxFolder> {
         let resp = self
             .api_request(Method::GET, &format!("/folders/{folder_id}"))
-            .query(&[("fields", "id,name,type,etag,parent,item_status")])
+            .query(&[(
+                "fields",
+                "id,name,type,etag,parent,item_status,path_collection",
+            )])
             .send()
             .await
             .with_context(|| format!("Failed to get folder info for {folder_id}"))?;
@@ -100,12 +103,21 @@ impl BoxClient {
             .await
             .with_context(|| format!("Failed to delete folder {folder_id}"))?;
 
-        let status = resp.status();
-        let body = if status.is_success() {
-            String::new()
-        } else {
-            resp.text().await.unwrap_or_default()
-        };
-        super::client::delete_outcome(status, &body, &format!("Folder {folder_id} was modified"))
+        super::client::delete_response(resp, &format!("Folder {folder_id} was modified")).await
+    }
+
+    /// Delete a folder together with everything in it. Only for upload-only
+    /// roots, where the local folder is the master and changes on Box are
+    /// undone. Two-way roots use [`Self::delete_folder`].
+    #[allow(dead_code)] // used by upload-only roots
+    pub async fn delete_folder_recursive(&self, folder_id: &str) -> Result<()> {
+        let resp = self
+            .api_request(Method::DELETE, &format!("/folders/{folder_id}"))
+            .query(&[("recursive", "true")])
+            .send()
+            .await
+            .with_context(|| format!("Failed to delete folder {folder_id} with its content"))?;
+
+        super::client::delete_response(resp, &format!("Folder {folder_id} was modified")).await
     }
 }
