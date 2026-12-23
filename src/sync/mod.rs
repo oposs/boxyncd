@@ -464,6 +464,7 @@ impl SyncEngine {
                 charset: self.charset(),
                 // Files that are not tracked yet get their rows in this pass.
                 expects_content: AtomicBool::new(db_count > 0 || has_content),
+                leaving: local_deletes(&actions),
             };
             self.execute_actions(root_index, &actions, &probe, &remote_tree, &local_tree)
                 .await?
@@ -1076,7 +1077,7 @@ impl SyncEngine {
                     .await?
                     .is_some_and(|e| e.entry_type == "folder");
                 if on_disk_dir || tracked_dir {
-                    self.delete_local_dir(root_index, base_path, relative_path)
+                    self.delete_local_dir(root_index, probe, relative_path)
                         .await?;
                 } else if let Some(trash_base) = root.resolved_remote_trash_path() {
                     // Move to trash instead of deleting
@@ -1098,6 +1099,7 @@ impl SyncEngine {
                                 .with_context(|| format!("Cannot stat {}", full_path.display()));
                         }
                         Err(_) => {
+                            probe.check_absent(&self.pool, root_index).await?;
                             tracing::debug!(path = %relative_path, "already gone locally");
                             if let Some(entry) =
                                 state::get_by_path(&self.pool, root_index, relative_path).await?
@@ -1122,6 +1124,7 @@ impl SyncEngine {
                                 .with_context(|| format!("Cannot stat {}", full_path.display()));
                         }
                         Err(_) => {
+                            probe.check_absent(&self.pool, root_index).await?;
                             tracing::debug!(path = %relative_path, "already gone locally");
                         }
                     }
@@ -2344,10 +2347,10 @@ impl SyncEngine {
     /// synced file below it could not be deleted: then the folder stays
     /// tracked so the next sync retries the delete instead of creating the
     /// folder on Box again.
-    pub(crate) async fn delete_local_dir(
+    async fn delete_local_dir(
         &self,
         root_index: i64,
-        base_path: &Path,
+        probe: &RootProbe<'_>,
         rel: &str,
     ) -> Result<()> {
         let trash_base = self.config.sync[root_index as usize].resolved_remote_trash_path();
@@ -2356,20 +2359,29 @@ impl SyncEngine {
         for entry in tracked_below(entries, rel) {
             let result = if entry.entry_type == "folder" {
                 let retry = failed_below(&failed, &entry.relative_path);
-                self.remove_local_folder(base_path, &entry.relative_path, Some(&entry), retry)
-                    .await
+                self.remove_local_folder(
+                    root_index,
+                    probe,
+                    &entry.relative_path,
+                    Some(&entry),
+                    retry,
+                )
+                .await
             } else {
-                self.remove_local_file(base_path, &entry, trash_base.as_deref())
+                self.remove_local_file(probe, &entry, trash_base.as_deref())
                     .await
             };
             if let Err(e) = result {
+                if e.is::<RootVanished>() {
+                    return Err(e);
+                }
                 tracing::warn!(path = %entry.relative_path, error = format!("{e:#}"), "kept: could not delete locally");
                 failed.push(entry.relative_path.clone());
             }
         }
         let folder = state::get_by_path(&self.pool, root_index, rel).await?;
         let retry = failed_below(&failed, rel);
-        self.remove_local_folder(base_path, rel, folder.as_ref(), retry)
+        self.remove_local_folder(root_index, probe, rel, folder.as_ref(), retry)
             .await
     }
 
@@ -2378,14 +2390,16 @@ impl SyncEngine {
     /// not be deleted) a non-empty folder keeps it.
     async fn remove_local_folder(
         &self,
-        base_path: &Path,
+        root_index: i64,
+        probe: &RootProbe<'_>,
         rel: &str,
         entry: Option<&SyncEntry>,
         retry: bool,
     ) -> Result<()> {
-        let full_path = sync_path::local_path(base_path, rel, self.charset());
+        let full_path = sync_path::local_path(probe.base_path, rel, self.charset());
         match tokio::fs::symlink_metadata(&full_path).await {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                probe.check_absent(&self.pool, root_index).await?;
                 tracing::debug!(path = %rel, "already gone locally");
             }
             Err(e) => {
@@ -2426,15 +2440,18 @@ impl SyncEngine {
     /// content still equals the last synced state.
     async fn remove_local_file(
         &self,
-        base_path: &Path,
+        probe: &RootProbe<'_>,
         entry: &SyncEntry,
         trash_base: Option<&Path>,
     ) -> Result<()> {
         let rel = &entry.relative_path;
-        let full_path = sync_path::local_path(base_path, rel, self.charset());
+        let full_path = sync_path::local_path(probe.base_path, rel, self.charset());
         let meta = match tokio::fs::symlink_metadata(&full_path).await {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                probe
+                    .check_absent(&self.pool, entry.sync_root_index)
+                    .await?;
                 tracing::debug!(path = %rel, "already gone locally");
                 return state::delete_entry(&self.pool, entry.id).await;
             }
@@ -2632,6 +2649,13 @@ impl SyncEngine {
         let RootFilter::Ready(filter) = self.root_filter(root_index, Side::Local).await? else {
             return Ok(SyncOutcome::default());
         };
+        let mut leaving = HashSet::new();
+        if let SyncAction::DeleteLocal { relative_path } = action {
+            // The action deletes what is tracked below a folder as well.
+            let below = state::get_below(&self.pool, root_index, relative_path).await?;
+            leaving.extend(below.into_iter().map(|e| e.relative_path));
+            leaving.insert(relative_path.clone());
+        }
         let probe = RootProbe {
             base_path,
             filter: &filter,
@@ -2640,6 +2664,7 @@ impl SyncEngine {
                 state::count_for_root(&self.pool, root_index).await? > 0
                     || root_has_content_at(base_path, &filter, self.charset()).await,
             ),
+            leaving,
         };
         let _permit = self.semaphore.acquire().await?;
         let mut outcome = SyncOutcome::default();
@@ -3334,9 +3359,9 @@ fn walk_is_trusted(walk: &LocalWalk, has_content: bool) -> bool {
 }
 
 /// The look at the folder of a root directly before something new is written
-/// into it. A file in the empty mount point of an unmounted share would make
-/// the root look mounted, and the next pass would delete on Box all the
-/// others it tracks.
+/// into it, or before the row of a path missing there is dropped. A file in
+/// the empty mount point of an unmounted share would make the root look
+/// mounted, and the next pass would delete on Box all the others it tracks.
 struct RootProbe<'a> {
     base_path: &'a Path,
     filter: &'a PathFilter,
@@ -3345,12 +3370,35 @@ struct RootProbe<'a> {
     /// Not so while the first sync of a root has not put anything into an
     /// empty folder yet.
     expects_content: AtomicBool,
+    /// Tracked paths that the pass or event deletes locally.
+    leaving: HashSet<String>,
 }
 
 impl RootProbe<'_> {
     async fn check(&self) -> std::result::Result<(), RootVanished> {
         if self.expects_content.load(Ordering::Relaxed) && !self.has_content().await {
             return Err(RootVanished);
+        }
+        Ok(())
+    }
+
+    /// To be called when a path to delete locally is not there, before its row
+    /// goes. An empty root folder may just not be mounted: the file would come
+    /// back untracked and be uploaded again.
+    ///
+    /// The folder may be empty when this pass or event deletes all that the
+    /// root tracks. Else the remaining rows would make the next pass suspend
+    /// the root anyway.
+    async fn check_absent(&self, pool: &SqlitePool, root_index: i64) -> Result<()> {
+        if self.has_content().await {
+            return Ok(());
+        }
+        let rows = state::get_all_for_root(pool, root_index).await?;
+        if rows
+            .iter()
+            .any(|e| !self.leaving.contains(&e.relative_path))
+        {
+            return Err(RootVanished.into());
         }
         Ok(())
     }
@@ -3369,9 +3417,20 @@ impl RootProbe<'_> {
     }
 }
 
+/// The paths a pass deletes locally.
+fn local_deletes(actions: &[SyncAction]) -> HashSet<String> {
+    actions
+        .iter()
+        .filter_map(|a| match a {
+            SyncAction::DeleteLocal { relative_path } => Some(relative_path.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The local folder of a root went away during a pass or an event. Nothing is
-/// recorded for the change that was to be written, so the next full pass finds
-/// it again: it compares Box with the unchanged DB rows.
+/// recorded for the change that was to be made there, so the next full pass
+/// finds it again: it compares Box with the unchanged DB rows.
 #[derive(Debug)]
 struct RootVanished;
 
@@ -3379,7 +3438,7 @@ impl std::fmt::Display for RootVanished {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(
             "local folder became empty or went away during the sync (file system not \
-             mounted?), nothing more was written, a later full sync handles the rest",
+             mounted?), nothing more was changed there, a later full sync handles the rest",
         )
     }
 }
@@ -4180,6 +4239,7 @@ mod guard_tests {
             filter: &filter,
             charset: engine.charset(),
             expects_content: true.into(),
+            leaving: Default::default(),
         };
         let out = engine
             .execute_actions(0, &actions, &probe, &[], &[])
@@ -5497,6 +5557,155 @@ mod guard_tests {
         }
     }
 
+    /// A two-way root that tracks the files `names`, each with its name as
+    /// Box ID and content; the Box folder is empty.
+    async fn deleted_on_box(names: &[&str], trash: Option<&Path>) -> MovedFixture {
+        let mut f = MovedFixture::new(false, "123").await;
+        f.delete_locally("keep.txt");
+        f.delete_locally("d");
+        f.engine.forget_at_and_below(0, "d").await.unwrap();
+        f.engine.config.sync[0].remote_trash_path = trash.map(Path::to_path_buf);
+        for name in names {
+            let path = f.root.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, name).unwrap();
+            let mut row = entry(name);
+            row.box_id = Some((*name).into());
+            row.local_sha1 = Some(crate::util::hash::compute_sha1(&path).await.unwrap());
+            state::upsert(&f.engine.pool, &row).await.unwrap();
+        }
+        if names.iter().any(|name| name.starts_with("d/")) {
+            let mut d = folder_entry("d");
+            d.box_id = Some("fd".into());
+            state::upsert(&f.engine.pool, &d).await.unwrap();
+        }
+        f.box_lists(vec![("123", Vec::new())]);
+        f
+    }
+
+    /// Run local deletes as one pass that planned them.
+    async fn run_local_deletes(f: &MovedFixture, paths: &[&str]) -> anyhow::Result<()> {
+        let actions: Vec<_> = paths
+            .iter()
+            .map(|p| super::SyncAction::DeleteLocal {
+                relative_path: (*p).into(),
+            })
+            .collect();
+        let filter = default_filter();
+        let probe = super::RootProbe {
+            base_path: f.root.path(),
+            filter: &filter,
+            charset: f.engine.charset(),
+            expects_content: true.into(),
+            leaving: super::local_deletes(&actions),
+        };
+        f.engine
+            .execute_actions(0, &actions, &probe, &[], &[])
+            .await
+            .map(|_| ())
+    }
+
+    fn box_trash_event(id: &str) -> super::RemoteEvent {
+        super::RemoteEvent {
+            event_type: "ITEM_TRASH".into(),
+            box_id: Some(id.into()),
+            name: Some(id.into()),
+            parent_id: Some("123".into()),
+        }
+    }
+
+    /// The share goes away before the local delete of what was deleted on
+    /// Box: a file that cannot be found is not "already gone".
+    #[tokio::test]
+    async fn local_delete_in_an_unmounted_root_keeps_the_rows() {
+        let aside = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        for trash in [None, Some(outside.path())] {
+            for event in [false, true] {
+                for path in ["a.txt", "d"] {
+                    let f = deleted_on_box(&["a.txt", "d/b.txt", "stays.txt"], trash).await;
+                    let before = f.rows().await;
+                    let share = Share {
+                        root: f.root.path().to_path_buf(),
+                        aside: aside.path().to_path_buf(),
+                    };
+                    share.unmount();
+                    let out = if event {
+                        let delete = super::SyncAction::DeleteLocal {
+                            relative_path: path.into(),
+                        };
+                        f.engine
+                            .execute_single_action(0, &delete, f.root.path(), None, None)
+                            .await
+                            .map(|_| ())
+                    } else {
+                        run_local_deletes(&f, &[path]).await
+                    };
+                    share.mount();
+                    assert!(out.is_err(), "{path}, event {event}, {trash:?}");
+                    assert_eq!(f.rows().await, before, "{path}, event {event}, {trash:?}");
+                }
+            }
+        }
+    }
+
+    /// Everything was deleted on Box. The deletes empty the folder, and that
+    /// is no unmounted share.
+    #[tokio::test]
+    async fn deletes_may_empty_a_two_way_root() {
+        let outside = tempfile::tempdir().unwrap();
+        for trash in [None, Some(outside.path())] {
+            for names in [vec!["a.txt"], vec!["a.txt", "b.txt", "c.txt"]] {
+                let f = deleted_on_box(&names, trash).await;
+                f.engine.sync_root(0).await.unwrap();
+                assert_eq!(names_in(f.root.path()), Vec::<String>::new());
+                assert_eq!(f.tracked().await, Vec::<String>::new());
+                f.engine.sync_root(0).await.unwrap();
+                assert!(!state::is_suspended(&f.engine.pool, 0).await.unwrap());
+
+                let f = deleted_on_box(&names, trash).await;
+                for name in &names {
+                    let ev = box_trash_event(name);
+                    f.engine.sync_remote_change(0, &ev).await.unwrap();
+                }
+                assert_eq!(f.tracked().await, Vec::<String>::new());
+                assert!(!state::is_suspended(&f.engine.pool, 0).await.unwrap());
+            }
+        }
+    }
+
+    /// The same, but the user deleted files locally after the deletes were
+    /// planned, so the folder is empty before its last delete.
+    #[tokio::test]
+    async fn deletes_of_files_already_gone_locally_end_the_pass() {
+        let outside = tempfile::tempdir().unwrap();
+        for trash in [None, Some(outside.path())] {
+            for gone in [vec!["b.txt"], vec!["a.txt", "b.txt"]] {
+                let f = deleted_on_box(&["a.txt", "b.txt"], trash).await;
+                for name in &gone {
+                    f.delete_locally(name);
+                }
+                run_local_deletes(&f, &["a.txt", "b.txt"]).await.unwrap();
+                assert_eq!(f.tracked().await, Vec::<String>::new());
+                f.engine.sync_root(0).await.unwrap();
+                assert!(!state::is_suspended(&f.engine.pool, 0).await.unwrap());
+            }
+            // The same for the event of the only file and of a whole folder.
+            for (name, path) in [("a.txt", "a.txt"), ("d/b.txt", "d")] {
+                let f = deleted_on_box(&[name], trash).await;
+                f.delete_locally(path);
+                let delete = super::SyncAction::DeleteLocal {
+                    relative_path: path.into(),
+                };
+                f.engine
+                    .execute_single_action(0, &delete, f.root.path(), None, None)
+                    .await
+                    .unwrap();
+                assert_eq!(f.tracked().await, Vec::<String>::new(), "{path}");
+            }
+        }
+    }
+
     fn new_box_file(id: &str, name: &str) -> super::RemoteEvent {
         super::RemoteEvent {
             event_type: "ITEM_UPLOAD".into(),
@@ -6482,6 +6691,20 @@ mod guard_tests {
         pool
     }
 
+    /// Delete the tracked folder "d", which was deleted on Box.
+    async fn delete_dir_d(engine: &SyncEngine, base: &Path) -> anyhow::Result<()> {
+        let rows = state::get_all_for_root(&engine.pool, 0).await.unwrap();
+        let filter = default_filter();
+        let probe = super::RootProbe {
+            base_path: base,
+            filter: &filter,
+            charset: engine.charset(),
+            expects_content: true.into(),
+            leaving: rows.into_iter().map(|e| e.relative_path).collect(),
+        };
+        engine.delete_local_dir(0, &probe, "d").await
+    }
+
     #[tokio::test]
     async fn local_folder_delete_keeps_untracked_content() {
         let root = tempfile::tempdir().unwrap();
@@ -6491,7 +6714,7 @@ mod guard_tests {
         tokio::fs::write(base.join("d/x.tmp"), b"x").await.unwrap();
         let engine = targeted_engine(base, tokens.path(), &["*"], &["*.tmp"], pool.clone());
 
-        engine.delete_local_dir(0, base, "d").await.unwrap();
+        delete_dir_d(&engine, base).await.unwrap();
 
         assert!(!base.join("d/t.txt").exists());
         assert!(base.join("d/x.tmp").exists());
@@ -6514,7 +6737,7 @@ mod guard_tests {
         let pool = tracked_folder(base, b"changed", Some(b"original")).await;
         let engine = targeted_engine(base, tokens.path(), &["*"], &[], pool.clone());
 
-        engine.delete_local_dir(0, base, "d").await.unwrap();
+        delete_dir_d(&engine, base).await.unwrap();
 
         assert!(base.join("d/t.txt").exists());
         assert!(
@@ -6536,7 +6759,7 @@ mod guard_tests {
         let pool = tracked_folder(base, b"changed", Some(b"original")).await;
         let engine = targeted_engine(base, tokens.path(), &["*"], &[], pool.clone());
 
-        engine.delete_local_dir(0, base, "d").await.unwrap();
+        delete_dir_d(&engine, base).await.unwrap();
         assert!(state::get_by_path(&pool, 0, "d").await.unwrap().is_none());
 
         // "fd" was deleted on Box. The parent is created anew on Box; offline
@@ -6563,7 +6786,7 @@ mod guard_tests {
         let d = base.join("d");
         std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o555)).unwrap();
 
-        let result = engine.delete_local_dir(0, base, "d").await;
+        let result = delete_dir_d(&engine, base).await;
         std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
         result.unwrap();
 
@@ -6587,7 +6810,7 @@ mod guard_tests {
         let pool = tracked_folder(base, b"t", None).await;
         let engine = targeted_engine(base, tokens.path(), &["*"], &[], pool.clone());
 
-        engine.delete_local_dir(0, base, "d").await.unwrap();
+        delete_dir_d(&engine, base).await.unwrap();
 
         assert!(!base.join("d").exists());
         assert!(state::get_by_path(&pool, 0, "d").await.unwrap().is_none());
@@ -6620,7 +6843,7 @@ mod guard_tests {
         });
         let engine = offline_engine_with(pool.clone(), tokens.path(), cfg);
 
-        engine.delete_local_dir(0, base, "d").await.unwrap();
+        delete_dir_d(&engine, base).await.unwrap();
 
         assert!(!base.join("d/t.txt").exists());
         assert!(base.join("d/x.tmp").exists(), "untracked file must stay");
