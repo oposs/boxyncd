@@ -627,18 +627,27 @@ impl SyncEngine {
             if remote_ts == local_ts {
                 continue;
             }
-            // The row is about an older Box item; this pass recorded the
-            // current one, and writing the row back would undo that.
-            if upload_only && db.box_id.as_deref() != Some(remote.box_id.as_str()) {
+            if upload_only && remote_ts < local_ts {
                 continue;
             }
 
             let path = &db.relative_path;
 
+            // `db`, `remote` and `local` are from before the actions ran. An
+            // action that wrote the row (every write sets `last_sync_at`) has
+            // set the times too, and one that failed left its error there.
+            let Some(row) = state::get_by_path(&self.pool, root_index, path).await? else {
+                continue;
+            };
+            if row.last_sync_at != db.last_sync_at || row.sync_status != "synced" {
+                continue;
+            }
+            // The row is about another Box item than the listed one.
+            if upload_only && row.box_id.as_deref() != Some(remote.box_id.as_str()) {
+                continue;
+            }
+
             if remote_ts < local_ts {
-                if upload_only {
-                    continue;
-                }
                 // Remote is older — set local mtime to match
                 let full_path = sync_path::local_path(base_path, path, self.charset());
                 let ts_str = remote.modified_at.as_deref().unwrap_or_default();
@@ -653,21 +662,21 @@ impl SyncEngine {
                     chrono::DateTime::from_timestamp(dur.as_secs() as i64, dur.subsec_nanos())
                         .unwrap_or_default()
                         .to_rfc3339();
-                let mut entry = db.clone();
+                let mut entry = row;
                 entry.local_modified_at = Some(new_local_mtime);
                 state::upsert(&self.pool, &entry).await?;
                 fixed += 1;
                 tracing::debug!(path = %path, "fixup: set local mtime to older remote timestamp");
             } else {
                 // Local is older — push to Box
-                if let Some(ref box_id) = db.box_id {
+                if let Some(ref box_id) = row.box_id {
                     let new_time = if upload_only {
                         whole_seconds(&local_ts)
                     } else {
                         local.modified_at.clone()
                     };
                     self.client.update_file_info(box_id, &new_time).await?;
-                    let mut entry = db.clone();
+                    let mut entry = row.clone();
                     entry.remote_modified_at = Some(new_time);
                     state::upsert(&self.pool, &entry).await?;
                     outcome.modified_remote = true;
@@ -4635,8 +4644,10 @@ mod guard_tests {
             before
         );
 
+        state::upsert(&pool, &entry("a.txt")).await.unwrap();
+        let db = state::get_all_for_root(&pool, 0).await.unwrap();
         let out = engine
-            .fixup_timestamps(0, root.path(), &[entry("a.txt")], &remote, &local)
+            .fixup_timestamps(0, root.path(), &db, &remote, &local)
             .await
             .unwrap();
         assert!(!out.modified_remote);
@@ -6206,6 +6217,71 @@ mod guard_tests {
             .unwrap()
     }
 
+    /// The rows and times a pass writes are newer than what it listed: the
+    /// step that evens out times must not go back to the old ones.
+    #[tokio::test]
+    async fn times_step_leaves_what_the_pass_wrote() {
+        const OLD: &str = "2020-01-01T00:00:00Z";
+        const NEW: &str = "2025-01-01T00:00:00Z";
+        let mtime = |f: &MovedFixture| {
+            let meta = std::fs::metadata(f.root.path().join("d/t.txt")).unwrap();
+            super::whole_seconds(
+                &chrono::DateTime::<chrono::Utc>::from(meta.modified().unwrap()).into(),
+            )
+        };
+        let on_box = |sha1: &str, time: &str| {
+            let mut t = box_item("file", "t.txt");
+            t.id = "ft".into();
+            t.sha1 = Some(sha1.into());
+            t.content_modified_at = Some(time.into());
+            [("123", vec![box_folder("fd", "d")]), ("fd", vec![t])]
+        };
+
+        // Edited locally: the new version goes to Box.
+        for (upload_only, local, listed) in [(true, OLD, NEW), (false, OLD, NEW), (false, NEW, OLD)]
+        {
+            let case = format!("upload only {upload_only}, local {local}");
+            let f = MovedFixture::new(upload_only, "123").await;
+            f.delete_locally("keep.txt");
+            let file = f.root.path().join("d/t.txt");
+            std::fs::write(&file, b"edited").unwrap();
+            super::downloader::set_file_mtime(&file, local).unwrap();
+            f.full_pass(&on_box("x", listed)).await;
+
+            assert_eq!(f.writes(), ["upload version ft"], "{case}");
+            assert_eq!(mtime(&f), local, "{case}");
+            let row = state::get_by_path(&f.engine.pool, 0, "d/t.txt").await;
+            let row = row.unwrap().unwrap();
+            let sha1 = crate::util::hash::compute_sha1(&file).await.unwrap();
+            assert_eq!(row.local_sha1, Some(sha1), "{case}");
+            assert_eq!(row.remote_sha1.as_deref(), Some("sent"), "{case}");
+            assert_eq!(row.remote_etag.as_deref(), Some("sent"), "{case}");
+            assert_eq!(row.local_size, Some(6), "{case}");
+            assert_eq!(row.remote_modified_at.as_deref(), Some(local), "{case}");
+        }
+
+        // Edited on Box: the new version comes from there.
+        let f = MovedFixture::new(false, "123").await;
+        f.delete_locally("keep.txt");
+        super::downloader::set_file_mtime(&f.root.path().join("d/t.txt"), OLD).unwrap();
+        f.place("ft", Some(&["0", "123", "fd"]));
+        {
+            let mut files = f.engine.client.test_files.lock().unwrap();
+            let file = files.as_mut().unwrap().get_mut("ft").unwrap();
+            file.sha1 = Some("new".into());
+            file.content_modified_at = Some(NEW.into());
+        }
+        *f.engine.client.test_content.lock().unwrap() =
+            Some(Box::new(|_: &str| b"from box".to_vec()));
+        f.full_pass(&on_box("new", NEW)).await;
+        assert!(f.writes().is_empty(), "the old time went to Box");
+        assert_eq!(mtime(&f), NEW);
+        let row = state::get_by_path(&f.engine.pool, 0, "d/t.txt").await;
+        let row = row.unwrap().unwrap();
+        assert_eq!(row.remote_sha1.as_deref(), Some("new"));
+        assert_eq!(row.local_size, Some(8));
+    }
+
     /// A web link on Box has the name of a local file without a row. The link
     /// is not a version of the file: the file is sent as a new one.
     #[tokio::test]
@@ -6247,8 +6323,7 @@ mod guard_tests {
         }
     }
 
-    /// The row of a replaced Box file was just written anew by
-    /// `RecordSynced`; the old one must not come back.
+    /// The row names another Box file than the listed one: neither gets a time.
     #[tokio::test]
     async fn upload_root_fixup_leaves_rows_of_another_box_item() {
         let root = tempfile::tempdir().unwrap();
@@ -6261,7 +6336,8 @@ mod guard_tests {
             size: 1,
             modified_at: "2020-01-01T00:00:00Z".into(),
         }];
-        let db = [entry("a.txt")]; // Box ID "b"
+        state::upsert(&engine.pool, &entry("a.txt")).await.unwrap(); // Box ID "b"
+        let db = state::get_all_for_root(&engine.pool, 0).await.unwrap();
         let fixup = async |box_id: &str| {
             let remote = [remote_entry("a.txt", box_id, "2025-01-01T00:00:00Z")];
             engine

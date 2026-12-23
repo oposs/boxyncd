@@ -152,9 +152,10 @@ impl BoxClient {
     ) -> Result<BoxFile> {
         #[cfg(test)]
         if self.test_write(format!("upload version {file_id}")) {
-            return Ok(serde_json::from_value(
-                serde_json::json!({"id": file_id, "name": "f", "size": 1}),
-            )?);
+            return Ok(serde_json::from_value(serde_json::json!({
+                "id": file_id, "name": "f", "size": 1, "sha1": "sent", "etag": "sent",
+                "content_modified_at": content_modified_at
+            }))?);
         }
 
         let metadata = tokio::fs::metadata(local_path)
