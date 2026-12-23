@@ -73,6 +73,10 @@ pub struct ParsedFilter {
     /// The comments come from the template of boxyncd 0.10 or older, which
     /// describes the unordered reading of INC and EXC.
     pub old_header: bool,
+    /// The comments hold what the template says about a two-way root, or
+    /// about an upload-only one.
+    pub two_way_header: bool,
+    pub upload_header: bool,
 }
 
 /// Turn the bytes of a filter file into text: BOM stripped, UTF-8 kept,
@@ -97,6 +101,8 @@ pub fn parse_filter(text: &str) -> ParsedFilter {
         cnf: None,
         errors: Vec::new(),
         old_header: text.contains(OLD_HEADER_LINE),
+        two_way_header: text.contains(TWO_WAY_HEADER_LINE),
+        upload_header: text.contains(UPLOAD_HEADER_LINE),
     };
     for (i, raw) in text.split('\n').enumerate() {
         let line = raw.trim();
@@ -184,6 +190,12 @@ fn short_hex(h: Sha256) -> String {
 
 /// A comment line only the template of boxyncd 0.10 and older carries.
 const OLD_HEADER_LINE: &str = "sync only paths that match one of the INC lines";
+
+/// Text only `header_effect` of a two-way root carries.
+const TWO_WAY_HEADER_LINE: &str = "Nothing is ever deleted because of this file";
+
+/// Text only `header_effect` of an upload-only root carries.
+const UPLOAD_HEADER_LINE: &str = "Paths these lines leave out are moved to the Box trash";
 
 const HEADER: &str = "\
 # Which files of this shared folder are synced with Box.
@@ -613,6 +625,32 @@ mod tests {
         assert!(parse_filter(old).old_header);
         assert!(!parse_filter(&template_text(Path::new("/s"), Direction::Both)).old_header);
         assert!(!parse_filter("INC a").old_header);
+    }
+
+    #[test]
+    fn parse_filter_notices_header_of_each_direction() {
+        let p = Path::new("/s");
+        let rules = parse_filter("INC a").rules;
+        for direction in [Direction::Both, Direction::Upload] {
+            for text in [
+                template_text(p, direction),
+                confirmed_file_text(p, &rules, "k", direction),
+            ] {
+                let parsed = parse_filter(&text);
+                assert_eq!(
+                    parsed.two_way_header,
+                    direction == Direction::Both,
+                    "{text}"
+                );
+                assert_eq!(
+                    parsed.upload_header,
+                    direction == Direction::Upload,
+                    "{text}"
+                );
+            }
+        }
+        let parsed = parse_filter("INC a");
+        assert!(!parsed.two_way_header && !parsed.upload_header);
     }
 
     #[test]

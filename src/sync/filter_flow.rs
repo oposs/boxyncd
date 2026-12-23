@@ -17,7 +17,7 @@ use super::{
     RootFilter, SyncEngine, SyncEntry, control_only_folder, root_has_content_at,
     trashes_outside_rules,
 };
-use crate::config::SyncRoot;
+use crate::config::{Direction, SyncRoot};
 
 /// What processing a filter file changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,6 +258,8 @@ impl SyncEngine {
                 cnf: None,
                 errors: vec![e],
                 old_header: false,
+                two_way_header: false,
+                upload_header: false,
             },
         };
         let key = filter::root_rules_key(root, &parsed.rules);
@@ -350,6 +352,10 @@ impl SyncEngine {
                 stale: activation == Activation::Stale,
                 has_confirmed: confirmed_key.is_some(),
                 old_header: parsed.old_header,
+                wrong_header: match root.direction() {
+                    Direction::Both => parsed.upload_header,
+                    Direction::Upload => parsed.two_way_header,
+                },
             });
             match tokio::fs::write(&report_path, text).await {
                 Ok(()) => adopt_owner(
@@ -559,7 +565,6 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::config::Direction;
     use crate::sync::SyncAction;
     use crate::sync::filter::{parse_filter, root_rules_key};
     use crate::sync::guard_tests::{mem_pool, offline_engine_with};
@@ -1086,6 +1091,26 @@ mod tests {
             let report = f.report();
             assert!(report.starts_with("STATUS: NOT ACTIVE"), "{report}");
             assert!(report.contains(&f.key("INC a.txt")), "{report}");
+        }
+    }
+
+    #[tokio::test]
+    async fn report_notes_a_header_of_the_other_direction() {
+        for (from, to) in [
+            (Direction::Both, Direction::Upload),
+            (Direction::Upload, Direction::Both),
+        ] {
+            let hint = "The comments at the top of the filter file";
+            let mut f = Fixture::new(FILTER).await;
+            f.box_has(&[("1", &[])]);
+            f.set_direction(from);
+            assert!(!f.process().await);
+            assert!(!f.report().contains(hint), "{}", f.report());
+            let file = f.read(FILTER);
+            f.set_direction(to);
+            assert!(!f.process().await);
+            assert!(f.report().contains(hint), "{}", f.report());
+            assert_eq!(f.read(FILTER), file);
         }
     }
 

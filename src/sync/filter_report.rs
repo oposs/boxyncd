@@ -307,6 +307,8 @@ pub struct ReportInput<'a> {
     pub has_confirmed: bool,
     /// The filter file still carries the comments of boxyncd 0.10 or older.
     pub old_header: bool,
+    /// The comments in the filter file describe the other direction.
+    pub wrong_header: bool,
 }
 
 /// Binary units with one decimal, followed by the exact byte count.
@@ -493,6 +495,23 @@ pub fn render(input: &ReportInput) -> String {
             "  The comments at the top of the filter file come from boxyncd 0.10 or older\n  \
              and say that the order of the lines does not matter. That is no longer true."
         );
+    }
+    if input.wrong_header {
+        let _ = match input.direction {
+            Direction::Upload => writeln!(
+                out,
+                "  The comments at the top of the filter file say that nothing is ever deleted\n  \
+                 because of it. That is no longer true for this folder:\n  \
+                 Box files that the rules leave out are moved to the Box trash.\n  \
+                 Files in this folder are never changed or deleted."
+            ),
+            Direction::Both => writeln!(
+                out,
+                "  The comments at the top of the filter file say that paths the rules leave out\n  \
+                 are moved to the Box trash. That is no longer true: this folder now\n  \
+                 syncs in both directions, and such paths are left alone on both sides."
+            ),
+        };
     }
     if input.rules.rules.is_empty() {
         let _ = writeln!(out, "  (no rules)");
@@ -910,6 +929,7 @@ mod tests {
             stale: false,
             has_confirmed: true,
             old_header: false,
+            wrong_header: false,
         }
     }
 
@@ -937,6 +957,35 @@ mod tests {
         input.old_header = true;
         let text = render(&input);
         assert!(text.contains("0.10 or older"), "{text}");
+    }
+
+    #[test]
+    fn render_notes_header_of_the_other_direction() {
+        let rules = FilterRules::default();
+        let data = some_data();
+        let mut input = sample(
+            ReportStatus::NotActive,
+            Some(&data),
+            &rules,
+            &[],
+            Some("k1"),
+        );
+        assert!(!render(&input).contains("comments at the top"));
+        input.wrong_header = true;
+        let two_way = render(&input);
+        assert!(two_way.contains("syncs in both directions"), "{two_way}");
+        input.direction = Direction::Upload;
+        let upload = render(&input);
+        for part in [
+            "say that nothing is ever deleted",
+            "no longer true for this folder",
+            "Box files that the rules leave out are moved to the Box trash",
+            "Files in this folder are never",
+        ] {
+            assert!(upload.contains(part), "{part}: {upload}");
+        }
+        input.wrong_header = false;
+        assert!(!render(&input).contains("comments at the top"));
     }
 
     #[test]
