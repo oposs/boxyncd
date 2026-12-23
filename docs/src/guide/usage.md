@@ -92,9 +92,12 @@ everything on Box". Instead it **suspends** that sync root:
   boxyncd never re-creates a missing folder: a folder created on an unmounted
   mount point blocks the later mount.
 
-Once suspended, no further deletions are sent to Box. The two recovery
-commands below cannot delete Box content. Only `resume --accept-missing`, for
-upload-only roots, does.
+Once suspended, no further deletions are sent to Box. For a root that syncs both
+ways, the two recovery commands below do not delete Box content. For an
+[upload-only root](configuration.md#upload-only-roots), the sync after every
+`resume` moves Box items inside the rules that do not exist locally to the Box
+trash, for example files added on Box in the meantime. With a `filter_file` it
+also moves the items that the rules leave out.
 
 To recover, restore the folder and run one of:
 
@@ -106,7 +109,10 @@ boxyncd resume --from-box   # re-download everything from Box instead
 `boxyncd resume` is for when you've put every tracked file back locally
 (e.g. restored from a backup or trash). It's refused if any tracked file is
 still missing. For an upload-only root the refusal lists the first ten missing
-paths and the total.
+paths and the total. There, a tracked path also counts as missing when it or a
+folder above it is now a symbolic link, or when a folder has taken the place of
+a file or a file the place of a folder. The command is also refused when a
+tracked path of an upload-only root cannot be read.
 
 For an [upload-only root](configuration.md#upload-only-roots) `resume --from-box` is refused, because such a root never takes files from Box. A new upload-only root whose folder is empty or missing is not suspended: it waits.
 
@@ -122,10 +128,14 @@ deleted:
 boxyncd resume --accept-missing /share/lib-software
 ```
 
-This prints how many tracked files are missing and the first ten paths, resumes
-the root and deletes the missing files on Box. Run `boxyncd resume` first: its
-refusal shows the same paths and changes nothing. The option needs the path or
-index of the root and is refused:
+**Warning:** check first that every file system mounted below the local folder is
+mounted. boxyncd checks only the folder of the root as a whole, so the files of
+an unmounted file system below it are accepted as deleted.
+
+This prints how many tracked files and folders are missing and the first ten
+paths, resumes the root and deletes the missing items that are inside the rules
+on Box. Run `boxyncd resume` first: its refusal shows the same paths and changes
+nothing. The option needs the path or index of the root and is refused:
 
 - while the local folder is missing or empty, for example because the share is not mounted
 - while the filter file waits for confirmation

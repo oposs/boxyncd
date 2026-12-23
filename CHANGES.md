@@ -6,11 +6,12 @@
 
 - A `[[sync]]` root can set `direction = "upload"`: the local folder is the master, and boxyncd never changes or deletes a local file because of Box. Changes made on Box are undone: an edited or deleted file is uploaded again, and anything inside the rules that exists only on Box is moved to the Box trash, also on the first sync. Such a root does not sync while its Box folder is the same as, contains or lies inside the Box folder of another root, and boxyncd refuses a config in which its `local_path` overlaps in the same way with the `local_path` or `remote_trash_path` of a two-way root.
 - An upload-only root with a `filter_file` also moves the Box items that the rules leave out to the Box trash. It syncs nothing until the key from the report is added as the `CNF` line, and a change of `direction`, `box_folder_id` or the `config.toml` rules needs a new key.
-- `boxyncd resume --accept-missing <path>` resumes a suspended upload-only root whose files were deleted on purpose. It prints how many files are missing and the first ten, and the sync that follows deletes them on Box. It is refused while the local folder is missing or empty, for example on an unmounted share.
+- `boxyncd resume --accept-missing <path>` resumes a suspended upload-only root whose files were deleted on purpose. It prints how many files and folders are missing and the first ten, and the sync that follows deletes those inside the rules on Box. It is refused while the local folder is missing or empty, but a file system that is not mounted below that folder is not detected.
 
 ### Changed
 
 - `boxyncd dry-run` shows the path of the item for each `del-remote` line. Before, it showed the Box ID.
+- The `boxyncd resume --from-box` hint in `boxyncd status` and in a refused `boxyncd resume` now names the folder of the root. Without it, the command resumes every suspended root. Paths with spaces or other special characters, also the one after `-c`, are quoted in these hints.
 
 ### Fixed
 

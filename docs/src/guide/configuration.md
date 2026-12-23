@@ -149,7 +149,7 @@ The same applies on the first sync: a file inside the rules that exists only on 
 
 - An edited, deleted or added file in a folder that boxyncd already syncs is handled when Box reports the change.
 - A new folder on Box, everything in it, renames, moves, web links and items outside the rules wait for the next full sync (`general.full_sync_interval_secs`, default one day).
-- A change to an item that was moved or renamed on Box, or to the content of a folder that was moved out of the folder of the root, also waits for the next full sync. The same holds while Box does not tell where the item is.
+- A change to an item that was moved or renamed on Box, or to the content of a folder that was moved or renamed there, also waits for the next full sync. The same holds while Box does not tell where the item is.
 - `boxyncd sync-now` runs a full sync at once.
 
 Give the Box users the Viewer role on the folder. They can then read the files but not change them, which avoids the uploads that undo their changes.
@@ -179,7 +179,7 @@ A folder counts as empty when nothing in it matches the rules.
 - A root that has never synced anything waits. Each pass logs `not syncing: waiting for the local folder` with the reason `local folder of an upload-only root is empty or missing`, and nothing changes on Box. boxyncd does not create the folder.
 - A root that has synced before is suspended. `boxyncd resume` works only when every tracked file and folder is back. If files were deleted on purpose, `boxyncd resume --accept-missing <path>` releases the root and deletes them on Box, see [Recovering a Suspended Sync Folder](usage.md#recovering-a-suspended-sync-folder). `boxyncd resume --from-box` is refused.
 
-**Warning:** boxyncd checks only the folder of the root as a whole. If a file system mounted *below* `local_path` is not mounted, its files look deleted and go to the Box trash. Use one root per file system.
+**Warning:** boxyncd checks only the folder of the root as a whole. If a file system mounted *below* `local_path` is not mounted, its files look deleted and go to the Box trash. Use one root per file system. The same holds for `boxyncd resume --accept-missing`: check that every file system is mounted before you run it.
 
 If you mount a share after boxyncd has started, restart boxyncd. Without a restart:
 

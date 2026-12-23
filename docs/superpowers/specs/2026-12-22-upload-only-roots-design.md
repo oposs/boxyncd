@@ -207,8 +207,11 @@ files (filter file template, filter report, local alert file).
   Before an event changes anything on Box, Box therefore has to confirm the
   place: for a delete, a new version or a time stamp, the item's
   `path_collection` contains `box_folder_id`, its parent is the folder
-  tracked for the path and it still has the tracked name; for an upload or a
-  new folder, the receiving folder is below `box_folder_id`. The same check runs for each tracked item below a
+  tracked for the path, and the folder names after `box_folder_id` with its own
+  name give the tracked path (ruling R27); for an upload or a new folder, the
+  same path comparison holds for the receiving folder. A folder name that Box
+  leaves out is no usable answer. Changes below a folder renamed on Box
+  therefore wait for the next full pass. The same check runs for each tracked item below a
   folder that was deleted locally, there in the full pass too. On a mismatch
   (logged at info) or without a usable answer (logged at warn) nothing changes
   on Box and the DB row stays; the next full pass lists the real tree and
@@ -223,11 +226,17 @@ files (filter file template, filter report, local alert file).
   and its cleanup removes empty folders anywhere below it. Paths are compared
   by component, with symbolic links resolved.
 - **Refused resume (ruling R23).** For an upload-only root the refusal names
-  the first ten missing tracked paths, the total, and the option below.
+  the first ten missing tracked paths, the total, and the option below, and asks
+  to check that every file system below the root is mounted. Both resume modes
+  look for the items the local walk would find: a path that is or lies behind a
+  symbolic link, or has the wrong type, counts as missing. A stat error other
+  than "not found" refuses both.
 - **Accepting missing files (ruling R24).** `resume --accept-missing <target>`
   releases a suspended upload-only root whose files were deleted on purpose.
-  It prints the missing paths and clears the suspension; the deletes run in the
-  normal full pass with all its checks. It needs an explicit target, excludes
+  It prints the first ten missing paths and their number, says that Box items
+  that do not exist locally go to the Box trash, and clears the suspension; the
+  deletes run in the normal full pass with all its checks. A file system that is
+  not mounted below the root is not detected. It needs an explicit target, excludes
   `--from-box`, and is refused for a two-way root, while the folder does not
   pass the vanished-root gate, while the filter file waits for confirmation,
   and when a tracked path gives a stat error other than "not found".
