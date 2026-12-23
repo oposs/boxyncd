@@ -2894,6 +2894,7 @@ mod guard_tests {
             include: None,
             rules: None,
             filter_file: None,
+            direction_raw: None,
         });
         let pool = mem_pool().await;
         state::suspend(&pool, 0, "local sync root is empty")
@@ -2997,6 +2998,7 @@ mod guard_tests {
             include: (!include.is_empty()).then(|| include.iter().map(|s| s.to_string()).collect()),
             rules: None,
             filter_file: None,
+            direction_raw: None,
         });
         offline_engine_with(pool, tokens, cfg)
     }
@@ -3454,6 +3456,7 @@ mod guard_tests {
             include: None,
             rules: None,
             filter_file: None,
+            direction_raw: None,
         });
         let engine = offline_engine_with(pool.clone(), tokens.path(), cfg);
 

@@ -122,6 +122,17 @@ impl Default for AuthConfig {
     }
 }
 
+/// Which way changes flow for a sync root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Direction {
+    /// Changes on either side are copied to the other.
+    #[default]
+    Both,
+    /// The local folder is the master: nothing on Box causes a local write,
+    /// and changes on Box are undone.
+    Upload,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct SyncRoot {
     pub local_path: PathBuf,
@@ -144,11 +155,33 @@ pub struct SyncRoot {
     pub rules: Option<Vec<String>>,
     /// Filter file below the sync root with further include/exclude rules.
     pub filter_file: Option<PathBuf>,
+    /// The `direction` key as written: "both" (default) or "upload". Kept as
+    /// text so that `validate` can name the root when it rejects a value.
+    /// Read it through `direction`.
+    #[serde(default, rename = "direction")]
+    pub direction_raw: Option<String>,
 }
 
 impl SyncRoot {
-    /// Reject a `filter_file` that is empty, absolute, leaves the sync root or does not end in a file name.
+    /// Reject contradictory or unknown settings: `direction`, `rules` and a
+    /// `filter_file` that is empty, absolute, leaves the sync root or does not
+    /// end in a file name.
     pub fn validate(&self) -> Result<()> {
+        if let Some(value) = &self.direction_raw
+            && !matches!(value.as_str(), "both" | "upload")
+        {
+            anyhow::bail!(
+                "sync root {}: direction must be \"both\" or \"upload\", not \"{value}\"",
+                self.local_path.display()
+            );
+        }
+        // An upload-only root never deletes local files, so it has nothing to trash.
+        if self.direction_raw.as_deref() == Some("upload") && self.remote_trash_path.is_some() {
+            anyhow::bail!(
+                "sync root {} sets remote_trash_path together with direction = \"upload\"; an upload-only root never removes local files",
+                self.local_path.display()
+            );
+        }
         if let Some(rules) = &self.rules {
             if self.include.is_some() || !self.exclude.is_empty() {
                 anyhow::bail!(
@@ -183,6 +216,23 @@ impl SyncRoot {
             }
         }
         Ok(())
+    }
+
+    /// The `direction` of this root. Assumes `validate` passed.
+    // The engine reads this once upload-only roots are handled there.
+    #[allow(dead_code)]
+    pub fn direction(&self) -> Direction {
+        match self.direction_raw.as_deref() {
+            Some("upload") => Direction::Upload,
+            _ => Direction::Both,
+        }
+    }
+
+    /// Whether the local folder is the master of this root.
+    // The engine reads this once upload-only roots are handled there.
+    #[allow(dead_code)]
+    pub fn is_upload_only(&self) -> bool {
+        self.direction() == Direction::Upload
     }
 
     /// Filter file path relative to the sync root, with forward slashes.
@@ -573,6 +623,47 @@ mod tests {
         assert!(set.any_match(".trash/sub"));
         assert!(set.any_match(".trash/sub/x/y.txt"));
         assert!(!set.any_match(".trash/other"));
+    }
+
+    #[test]
+    fn direction_defaults_to_both() {
+        let r = root("");
+        assert!(r.validate().is_ok());
+        assert_eq!(r.direction(), Direction::Both);
+        assert!(!r.is_upload_only());
+    }
+
+    #[test]
+    fn direction_upload_parses() {
+        let r = root("direction='upload'");
+        assert!(r.validate().is_ok());
+        assert_eq!(r.direction(), Direction::Upload);
+        assert!(r.is_upload_only());
+    }
+
+    #[test]
+    fn direction_both_parses() {
+        let r = root("direction='both'");
+        assert!(r.validate().is_ok());
+        assert_eq!(r.direction(), Direction::Both);
+    }
+
+    #[test]
+    fn direction_unknown_value_is_error() {
+        let e = root("direction='down'").validate().unwrap_err().to_string();
+        for want in ["direction", "down", "/s"] {
+            assert!(e.contains(want), "{want}: {e}");
+        }
+    }
+
+    #[test]
+    fn upload_with_remote_trash_path_is_error() {
+        let r = root("direction='upload'\nremote_trash_path='.trash'");
+        let e = r.validate().unwrap_err().to_string();
+        for want in ["/s", "remote_trash_path"] {
+            assert!(e.contains(want), "{want}: {e}");
+        }
+        assert!(root("remote_trash_path='.trash'").validate().is_ok());
     }
 
     #[test]

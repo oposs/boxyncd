@@ -39,6 +39,10 @@ max_concurrent_transfers = 4
 [[sync]]
 local_path = "/home/user/BoxSync"
 box_folder_id = "0"
+# "both" (default) copies changes in both directions. "upload" makes the local
+# folder the master: nothing on Box changes local files, and changes made on
+# Box are undone. It cannot be combined with remote_trash_path.
+# direction = "upload"
 # Which paths sync. The lines are read from top to bottom and the last line
 # that matches a path decides; a path no line matches does not sync.
 # Default: ["INC *"] (everything). The older keys include/exclude still work.
