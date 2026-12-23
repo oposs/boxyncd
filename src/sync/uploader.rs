@@ -112,8 +112,7 @@ pub async fn upload_version_and_record(
 
 /// Convert a file's mtime to RFC 3339 string (second precision, UTC).
 ///
-/// Box's API rejects fractional seconds with more than 3 digits,
-/// so we truncate to whole seconds for maximum compatibility.
+/// Box gets whole seconds only, see `whole_seconds` in the parent module.
 fn file_mtime_rfc3339(meta: &std::fs::Metadata) -> Result<String> {
     use chrono::SecondsFormat;
     use std::time::UNIX_EPOCH;

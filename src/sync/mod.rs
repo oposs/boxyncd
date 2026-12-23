@@ -670,11 +670,7 @@ impl SyncEngine {
             } else {
                 // Local is older — push to Box
                 if let Some(ref box_id) = row.box_id {
-                    let new_time = if upload_only {
-                        whole_seconds(&local_ts)
-                    } else {
-                        local.modified_at.clone()
-                    };
+                    let new_time = whole_seconds(&local_ts);
                     self.client.update_file_info(box_id, &new_time).await?;
                     let mut entry = row.clone();
                     entry.remote_modified_at = Some(new_time);
@@ -1433,7 +1429,7 @@ impl SyncEngine {
                     } else if local_ts < remote_ts {
                         // Local is older — push it to Box
                         if let Some(r) = remote {
-                            let ts_str = local.map(|l| l.modified_at.clone()).unwrap_or_default();
+                            let ts_str = whole_seconds(&local_ts);
                             self.client.update_file_info(&r.box_id, &ts_str).await?;
                             final_remote_mtime = Some(ts_str);
                             outcome.modified_remote = true;
@@ -3067,7 +3063,9 @@ fn means_absent(e: &std::io::Error) -> bool {
     )
 }
 
-/// A time in the form Box accepts for a file: UTC, no fractional seconds.
+/// A time in the form every Box call gets it: RFC 3339, UTC, whole seconds. The
+/// Box API reference allows milliseconds in some fields only and does not say
+/// that `content_modified_at` is one of them.
 fn whole_seconds(time: &chrono::DateTime<chrono::FixedOffset>) -> String {
     time.to_utc()
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
@@ -6215,6 +6213,48 @@ mod guard_tests {
     fn box_folder(id: &str, name: &str) -> crate::box_api::types::BoxItem {
         serde_json::from_value(serde_json::json!({"type": "folder", "id": id, "name": name}))
             .unwrap()
+    }
+
+    /// A local time finer than a second: Box gets and keeps whole seconds,
+    /// and later passes do not take the rest for a change.
+    #[tokio::test]
+    async fn box_gets_whole_seconds_once() {
+        for upload_only in [true, false] {
+            for tracked in [true, false] {
+                let case = format!("upload only {upload_only}, tracked {tracked}");
+                let f = MovedFixture::new(upload_only, "123").await;
+                f.delete_locally("keep.txt");
+                let file = f.root.path().join("d/t.txt");
+                super::downloader::set_file_mtime(&file, "2020-01-01T00:00:00.123456789Z").unwrap();
+                let row = state::get_by_path(&f.engine.pool, 0, "d/t.txt").await;
+                let mut row = row.unwrap().unwrap();
+                row.remote_sha1 = row.local_sha1.clone();
+                state::upsert(&f.engine.pool, &row).await.unwrap();
+                if !tracked {
+                    state::delete_entry(&f.engine.pool, row.id).await.unwrap();
+                }
+                let on_box = |time: &str| {
+                    let mut t = box_item("file", "t.txt");
+                    t.id = "ft".into();
+                    t.sha1 = row.local_sha1.clone();
+                    t.content_modified_at = Some(time.into());
+                    [("123", vec![box_folder("fd", "d")]), ("fd", vec![t])]
+                };
+
+                f.full_pass(&on_box("2025-01-01T00:00:00Z")).await;
+                assert_eq!(f.writes(), ["set time ft 2020-01-01T00:00:00Z"], "{case}");
+
+                let mut synced = Vec::new();
+                for _ in 0..3 {
+                    f.full_pass(&on_box("2020-01-01T00:00:00Z")).await;
+                    assert!(f.writes().is_empty(), "{case}");
+                    let row = state::get_by_path(&f.engine.pool, 0, "d/t.txt").await;
+                    synced.push(row.unwrap().unwrap().last_sync_at);
+                }
+                // A two-way root takes the time of Box, once.
+                assert_eq!(synced[1], synced[2], "{case}: written in every pass");
+            }
+        }
     }
 
     /// The rows and times a pass writes are newer than what it listed: the

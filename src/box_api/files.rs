@@ -229,7 +229,7 @@ impl BoxClient {
         content_modified_at: &str,
     ) -> Result<BoxFile> {
         #[cfg(test)]
-        if self.test_write(format!("set time {file_id}")) {
+        if self.test_write(format!("set time {file_id} {content_modified_at}")) {
             return Ok(serde_json::from_value(
                 serde_json::json!({"id": file_id, "name": "f", "size": 1}),
             )?);
