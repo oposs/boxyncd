@@ -13,6 +13,7 @@ mod uploader;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
 use sqlx::SqlitePool;
@@ -461,7 +462,8 @@ impl SyncEngine {
                 base_path,
                 filter: &local_filter,
                 charset: self.charset(),
-                tracked: db_count > 0,
+                // Files that are not tracked yet get their rows in this pass.
+                expects_content: AtomicBool::new(db_count > 0 || has_content),
             };
             self.execute_actions(root_index, &actions, &probe, &remote_tree, &local_tree)
                 .await?
@@ -1195,6 +1197,7 @@ impl SyncEngine {
                 tokio::fs::create_dir_all(&full_path)
                     .await
                     .with_context(|| format!("Failed to create dir: {}", full_path.display()))?;
+                probe.written().await;
 
                 // Record the directory in DB
                 if let Some(remote) = remote_by_path.get(relative_path.as_str()) {
@@ -2633,7 +2636,10 @@ impl SyncEngine {
             base_path,
             filter: &filter,
             charset: self.charset(),
-            tracked: state::count_for_root(&self.pool, root_index).await? > 0,
+            expects_content: AtomicBool::new(
+                state::count_for_root(&self.pool, root_index).await? > 0
+                    || root_has_content_at(base_path, &filter, self.charset()).await,
+            ),
         };
         let _permit = self.semaphore.acquire().await?;
         let mut outcome = SyncOutcome::default();
@@ -3335,17 +3341,31 @@ struct RootProbe<'a> {
     base_path: &'a Path,
     filter: &'a PathFilter,
     charset: sync_path::LegacyCharset,
-    /// Whether the root tracked something when the pass or event began. If
-    /// not, its first sync fills an empty folder.
-    tracked: bool,
+    /// Whether the folder must have content, so that an empty one went away.
+    /// Not so while the first sync of a root has not put anything into an
+    /// empty folder yet.
+    expects_content: AtomicBool,
 }
 
 impl RootProbe<'_> {
     async fn check(&self) -> std::result::Result<(), RootVanished> {
-        if self.tracked && !root_has_content_at(self.base_path, self.filter, self.charset).await {
+        if self.expects_content.load(Ordering::Relaxed) && !self.has_content().await {
             return Err(RootVanished);
         }
         Ok(())
+    }
+
+    /// To be called directly after a write, before any slow step. It looks at
+    /// the folder instead of trusting the write: a new folder that holds only
+    /// the filter file is no content.
+    async fn written(&self) {
+        if !self.expects_content.load(Ordering::Relaxed) && self.has_content().await {
+            self.expects_content.store(true, Ordering::Relaxed);
+        }
+    }
+
+    async fn has_content(&self) -> bool {
+        root_has_content_at(self.base_path, self.filter, self.charset).await
     }
 }
 
@@ -4159,7 +4179,7 @@ mod guard_tests {
             base_path: root.path(),
             filter: &filter,
             charset: engine.charset(),
-            tracked: true,
+            expects_content: true.into(),
         };
         let out = engine
             .execute_actions(0, &actions, &probe, &[], &[])
@@ -5392,6 +5412,152 @@ mod guard_tests {
             }
             share.mount();
         }
+    }
+
+    /// A two-way root that tracks nothing and has an empty folder. The folders
+    /// of `changed_box_folders` are on Box; the download number `unmount_at`
+    /// ends after the share was unmounted.
+    async fn unmount_during_first_sync(
+        unmount_at: usize,
+    ) -> (MovedFixture, Share, tempfile::TempDir) {
+        let (f, share, aside, _) = unmount_during_download().await;
+        f.delete_locally("d");
+        f.engine.forget_at_and_below(0, "d").await.unwrap();
+        f.box_lists(changed_box_folders());
+        let (share_in_hook, mut count) = (share.clone(), 0);
+        *f.engine.client.test_content.lock().unwrap() = Some(Box::new(move |_| {
+            count += 1;
+            if count == unmount_at {
+                share_in_hook.unmount();
+            }
+            b"from box".to_vec()
+        }));
+        (f, share, aside)
+    }
+
+    /// Order of the pass: "a.txt", the folders "d" and "n", "d/t.txt",
+    /// "n/b.txt".
+    #[tokio::test]
+    async fn first_sync_stops_when_the_share_goes_away() {
+        for (unmount_at, tracked) in [
+            (2, vec!["a.txt", "d", "n"]),
+            (3, vec!["a.txt", "d", "d/t.txt", "n"]),
+        ] {
+            let (f, share, _aside) = unmount_during_first_sync(unmount_at).await;
+            let out = f.engine.sync_root(0).await;
+            assert!(out.is_err(), "{unmount_at}: {out:?}");
+            assert_eq!(names_in(f.root.path()), Vec::<String>::new());
+            assert_eq!(f.tracked().await, tracked);
+
+            share.mount();
+            f.engine.sync_root(0).await.unwrap();
+            f.assert_has_the_box_changes().await;
+            assert_eq!(f.writes(), Vec::<String>::new());
+        }
+    }
+
+    /// A folder made by the pass is content too.
+    #[tokio::test]
+    async fn first_sync_stops_after_a_folder_only() {
+        let (f, share, _aside) = unmount_during_first_sync(1).await;
+        let mut folders = changed_box_folders();
+        folders[0].1.remove(0); // "a.txt"
+        f.box_lists(folders);
+        let out = f.engine.sync_root(0).await;
+        assert!(out.is_err(), "{out:?}");
+        assert_eq!(names_in(f.root.path()), Vec::<String>::new());
+        assert_eq!(f.tracked().await, ["d", "n"]);
+
+        share.mount();
+        f.box_lists(changed_box_folders());
+        f.engine.sync_root(0).await.unwrap();
+        f.assert_has_the_box_changes().await;
+        assert_eq!(f.writes(), Vec::<String>::new());
+    }
+
+    /// Nothing is tracked yet, but the folder held a file when the pass or
+    /// the event began.
+    #[tokio::test]
+    async fn first_sync_of_a_folder_with_files_stops_when_it_goes_away() {
+        for event in [false, true] {
+            let (f, share, _aside) = unmount_during_first_sync(1).await;
+            std::fs::write(f.root.path().join("keep.txt"), b"k").unwrap();
+            let out = if event {
+                f.engine
+                    .sync_remote_change(0, &new_box_file("a", "a.txt"))
+                    .await
+            } else {
+                f.engine.sync_root(0).await
+            };
+            assert!(out.is_err(), "event {event}: {out:?}");
+            assert_eq!(names_in(f.root.path()), Vec::<String>::new());
+            assert_eq!(f.tracked().await, Vec::<String>::new());
+            share.mount();
+            assert_eq!(names_in(f.root.path()), ["keep.txt"]);
+        }
+    }
+
+    fn new_box_file(id: &str, name: &str) -> super::RemoteEvent {
+        super::RemoteEvent {
+            event_type: "ITEM_UPLOAD".into(),
+            box_id: Some(id.into()),
+            name: Some(name.into()),
+            parent_id: Some("123".into()),
+        }
+    }
+
+    /// Events reach a root that tracks nothing. The first one fills the empty
+    /// folder, a later one finds the share gone.
+    #[tokio::test]
+    async fn first_sync_through_events() {
+        let (f, share, _aside) = unmount_during_first_sync(2).await;
+        f.place_as("c", "c.txt", IN_ROOT);
+        let event = async |id, name| {
+            f.engine
+                .sync_remote_change(0, &new_box_file(id, name))
+                .await
+        };
+        event("a", "a.txt").await.unwrap();
+        assert_eq!(names_in(f.root.path()), ["a.txt"]);
+        let out = event("c", "c.txt").await;
+        assert!(out.is_err(), "{out:?}");
+        assert_eq!(names_in(f.root.path()), Vec::<String>::new());
+        assert_eq!(f.tracked().await, ["a.txt"]);
+        share.mount();
+    }
+
+    /// The first folder a pass makes may hold only the filter file. That is
+    /// no content, and no reason to take the root for unmounted.
+    #[tokio::test]
+    async fn first_sync_into_the_folder_of_the_filter_file() {
+        let root = tempfile::tempdir().unwrap();
+        let tokens = tempfile::tempdir().unwrap();
+        let p = root.path();
+        let pool = mem_pool().await;
+        let engine = sub_filter_engine(p, tokens.path(), pool.clone());
+        confirm_all(&pool, p).await;
+        engine.prepare_filters().await.unwrap();
+        assert!(p.join("share/boxyncd-filter.txt").is_file());
+        let item = |kind: &str, id: &str, name: &str| {
+            serde_json::from_value(serde_json::json!({
+                "type": kind, "id": id, "name": name, "size": 8, "sha1": "new"
+            }))
+            .unwrap()
+        };
+        let top = engine.config.sync[0].box_folder_id.clone();
+        *engine.client.test_folders.lock().unwrap() = Some(
+            [
+                (top, vec![item("folder", "fs", "share")]),
+                ("fs".into(), vec![item("file", "x", "x.txt")]),
+            ]
+            .into(),
+        );
+        let info = serde_json::json!({"id": "x", "name": "x.txt", "size": 8, "sha1": "new"});
+        *engine.client.test_files.lock().unwrap() =
+            Some([("x".into(), serde_json::from_value(info).unwrap())].into());
+        *engine.client.test_content.lock().unwrap() = Some(Box::new(|_| b"x".to_vec()));
+        engine.sync_root(0).await.unwrap();
+        assert!(p.join("share/x.txt").is_file());
     }
 
     /// The first sync of a root starts with an empty or missing folder.

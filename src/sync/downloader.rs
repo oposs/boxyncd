@@ -64,6 +64,7 @@ pub async fn download_and_record(
     tokio::fs::rename(&tmp_path, &dest)
         .await
         .with_context(|| format!("Failed to rename temp file to {}", dest.display()))?;
+    probe.written().await;
 
     // Get the remote file metadata for DB recording
     let remote_file = client
