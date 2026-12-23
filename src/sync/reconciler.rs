@@ -434,17 +434,15 @@ fn reconcile_entry_upload(
             if l.is_dir {
                 return db.is_none().then(record);
             }
-            if let Some(d) = db
-                && l.sha1 == d.local_sha1
-                && r.sha1 == d.remote_sha1
-            {
-                return None;
-            }
-            // Equal content is only recorded; uploading it would repeat on
-            // every pass.
+            // Equal content is only recorded, once; uploading it would repeat
+            // on every pass.
             if l.sha1 == r.sha1 {
-                return Some(record());
+                let recorded =
+                    db.is_some_and(|d| l.sha1 == d.local_sha1 && r.sha1 == d.remote_sha1);
+                return (!recorded).then(record);
             }
+            // Differing content is sent whatever the DB says: a two-way
+            // conflict records both sides as they are.
             // The Box file's current id and etag, not the recorded ones: the
             // upload sends If-Match.
             Some(SyncAction::UploadVersion {
@@ -1088,6 +1086,18 @@ mod tests {
             Some(db_entry("a", "aaa", "aaa", "f1")),
         );
         assert_eq!(got, None);
+    }
+
+    #[test]
+    fn upload_two_way_conflict_row_reuploads() {
+        // A two-way conflict records both differing sides; after the root is
+        // switched to upload neither side has changed since, but they differ.
+        let got = upload_entry(
+            Some(local_file("a", "bbb")),
+            Some(remote_file("a", "ccc", "f1")),
+            Some(db_entry("a", "bbb", "ccc", "f1")),
+        );
+        assert_eq!(got, upload_version());
     }
 
     #[test]
