@@ -5,8 +5,9 @@ use sqlx::SqlitePool;
 
 use crate::box_api::BoxClient;
 use crate::util::hash;
-use crate::util::path::{self as sync_path, LegacyCharset};
+use crate::util::path as sync_path;
 
+use super::RootProbe;
 use super::state::{self, SyncEntry};
 
 /// Set a local file's mtime to match an RFC 3339 timestamp (e.g. from Box's
@@ -28,18 +29,26 @@ pub(super) fn set_file_mtime(path: &Path, rfc3339: &str) -> Result<()> {
 
 /// Download a file from Box and record the synced state in the DB.
 ///
-/// Writes to a `.boxyncd.tmp` file first, then renames for atomicity.
+/// Fetches the whole content first, as that can take long, and only then asks
+/// `probe` and writes: to a `.boxyncd.tmp` file, then a rename for atomicity.
 /// After writing, computes the local SHA-1 and upserts the DB entry.
 pub async fn download_and_record(
     client: &BoxClient,
     pool: &SqlitePool,
     box_id: &str,
     relative_path: &str,
-    base_path: &Path,
     root_index: i64,
-    charset: LegacyCharset,
+    probe: &RootProbe<'_>,
 ) -> Result<()> {
-    let dest = sync_path::local_path(base_path, relative_path, charset);
+    let dest = sync_path::local_path(probe.base_path, relative_path, probe.charset);
+
+    let content = client
+        .download_file(box_id)
+        .await
+        .with_context(|| format!("Failed to download {relative_path}"))?;
+
+    // No Box call may come between this and the rename below.
+    probe.check().await?;
 
     // Ensure parent directory exists
     if let Some(parent) = dest.parent() {
@@ -48,11 +57,13 @@ pub async fn download_and_record(
             .with_context(|| format!("Failed to create parent dir: {}", parent.display()))?;
     }
 
-    // Download (atomic via BoxClient — writes .boxyncd.tmp then renames)
-    client
-        .download_file(box_id, &dest)
+    let tmp_path = dest.with_extension("boxyncd.tmp");
+    tokio::fs::write(&tmp_path, content)
         .await
-        .with_context(|| format!("Failed to download {relative_path}"))?;
+        .with_context(|| format!("Failed to write temp file: {}", tmp_path.display()))?;
+    tokio::fs::rename(&tmp_path, &dest)
+        .await
+        .with_context(|| format!("Failed to rename temp file to {}", dest.display()))?;
 
     // Get the remote file metadata for DB recording
     let remote_file = client

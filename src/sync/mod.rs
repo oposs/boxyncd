@@ -457,7 +457,13 @@ impl SyncEngine {
         } else {
             tracing::info!(count = actions.len(), "actions to execute");
             // 3. Execute actions
-            self.execute_actions(root_index, &actions, base_path, &remote_tree, &local_tree)
+            let probe = RootProbe {
+                base_path,
+                filter: &local_filter,
+                charset: self.charset(),
+                tracked: db_count > 0,
+            };
+            self.execute_actions(root_index, &actions, &probe, &remote_tree, &local_tree)
                 .await?
         };
 
@@ -897,12 +903,14 @@ impl SyncEngine {
         })
     }
 
-    /// Execute a list of sync actions, returning what was touched for echo suppression.
+    /// Execute a list of sync actions, returning what was touched for echo
+    /// suppression. A failed action does not stop the others, except when the
+    /// local folder of the root went away ([`RootVanished`]).
     async fn execute_actions(
         &self,
         root_index: i64,
         actions: &[SyncAction],
-        base_path: &Path,
+        probe: &RootProbe<'_>,
         remote_tree: &[RemoteEntry],
         local_tree: &[LocalEntry],
     ) -> Result<SyncOutcome> {
@@ -924,7 +932,7 @@ impl SyncEngine {
                 .execute_action(
                     action,
                     root_index,
-                    base_path,
+                    probe,
                     &remote_by_path,
                     local_tree,
                     created.as_mut(),
@@ -932,6 +940,7 @@ impl SyncEngine {
                 .await
             {
                 Ok(action_outcome) => outcome.merge(action_outcome),
+                Err(e) if e.is::<RootVanished>() => return Err(e),
                 Err(e) => {
                     tracing::error!(error = format!("{e:#}"), action = ?action, "action failed");
                     if let Some(path) = action_path(action)
@@ -954,12 +963,13 @@ impl SyncEngine {
         &self,
         action: &SyncAction,
         root_index: i64,
-        base_path: &Path,
+        probe: &RootProbe<'_>,
         remote_by_path: &std::collections::HashMap<&str, &RemoteEntry>,
         local_tree: &[LocalEntry],
         created: Option<&mut CreatedFolders>,
     ) -> Result<SyncOutcome> {
         let root = &self.config.sync[root_index as usize];
+        let base_path = probe.base_path;
         if reconciler::refuses_local_write(root.direction(), action) {
             tracing::error!(
                 root = %root.local_path.display(),
@@ -991,9 +1001,8 @@ impl SyncEngine {
                     &self.pool,
                     box_id,
                     relative_path,
-                    base_path,
                     root_index,
-                    self.charset(),
+                    probe,
                 )
                 .await?;
             }
@@ -1166,6 +1175,7 @@ impl SyncEngine {
 
             SyncAction::CreateLocalDir { relative_path } => {
                 let full_path = sync_path::local_path(base_path, relative_path, self.charset());
+                probe.check().await?;
                 tracing::info!(path = %relative_path, "creating local directory");
                 tokio::fs::create_dir_all(&full_path)
                     .await
@@ -1268,9 +1278,8 @@ impl SyncEngine {
                     &self.pool,
                     box_id,
                     &conflict_rel,
-                    base_path,
                     root_index,
-                    self.charset(),
+                    probe,
                 )
                 .await?;
 
@@ -2601,6 +2610,15 @@ impl SyncEngine {
         remote: Option<&RemoteEntry>,
         local: Option<&LocalEntry>,
     ) -> Result<SyncOutcome> {
+        let RootFilter::Ready(filter) = self.root_filter(root_index, Side::Local).await? else {
+            return Ok(SyncOutcome::default());
+        };
+        let probe = RootProbe {
+            base_path,
+            filter: &filter,
+            charset: self.charset(),
+            tracked: state::count_for_root(&self.pool, root_index).await? > 0,
+        };
         let _permit = self.semaphore.acquire().await?;
         let mut outcome = SyncOutcome::default();
 
@@ -2616,7 +2634,7 @@ impl SyncEngine {
             .execute_action(
                 action,
                 root_index,
-                base_path,
+                &probe,
                 &remote_by_path,
                 &local_vec,
                 None,
@@ -2624,6 +2642,8 @@ impl SyncEngine {
             .await
         {
             Ok(action_outcome) => outcome.merge(action_outcome),
+            // Not an error of this item: its row stays as it is.
+            Err(e) if e.is::<RootVanished>() => return Err(e),
             Err(e) => {
                 tracing::error!(error = format!("{e:#}"), action = ?action, "targeted action failed");
                 if let Some(path) = action_path(action)
@@ -3290,6 +3310,45 @@ pub(crate) struct LocalWalk {
 fn walk_is_trusted(walk: &LocalWalk, has_content: bool) -> bool {
     has_content && !(walk.entries.is_empty() && walk.unreadable.is_empty())
 }
+
+/// The look at the folder of a root directly before something new is written
+/// into it. A file in the empty mount point of an unmounted share would make
+/// the root look mounted, and the next pass would delete on Box all the
+/// others it tracks.
+struct RootProbe<'a> {
+    base_path: &'a Path,
+    filter: &'a PathFilter,
+    charset: sync_path::LegacyCharset,
+    /// Whether the root tracked something when the pass or event began. If
+    /// not, its first sync fills an empty folder.
+    tracked: bool,
+}
+
+impl RootProbe<'_> {
+    async fn check(&self) -> std::result::Result<(), RootVanished> {
+        if self.tracked && !root_has_content_at(self.base_path, self.filter, self.charset).await {
+            return Err(RootVanished);
+        }
+        Ok(())
+    }
+}
+
+/// The local folder of a root went away during a pass or an event. Nothing is
+/// recorded for the change that was to be written, so the next full pass finds
+/// it again: it compares Box with the unchanged DB rows.
+#[derive(Debug)]
+struct RootVanished;
+
+impl std::fmt::Display for RootVanished {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "local folder became empty or went away during the sync (file system not \
+             mounted?), nothing more was written, a later full sync handles the rest",
+        )
+    }
+}
+
+impl std::error::Error for RootVanished {}
 
 /// What a pass over a root has to do, with the trees it was worked out from.
 struct RootPlan {
@@ -4079,8 +4138,15 @@ mod guard_tests {
                 box_id: "2".into(),
             },
         ];
+        let filter = default_filter();
+        let probe = super::RootProbe {
+            base_path: root.path(),
+            filter: &filter,
+            charset: engine.charset(),
+            tracked: true,
+        };
         let out = engine
-            .execute_actions(0, &actions, root.path(), &[], &[])
+            .execute_actions(0, &actions, &probe, &[], &[])
             .await
             .unwrap();
         assert!(!out.modified_remote);
@@ -5032,6 +5098,240 @@ mod guard_tests {
             let mut paths: Vec<String> = rows.into_iter().map(|e| e.relative_path).collect();
             paths.sort();
             paths
+        }
+    }
+
+    /// Moves the content of a folder away and back, like an unmount and a
+    /// mount of the file system behind it.
+    #[derive(Clone)]
+    struct Share {
+        root: std::path::PathBuf,
+        aside: std::path::PathBuf,
+    }
+
+    impl Share {
+        fn move_all(from: &Path, to: &Path) {
+            for name in names_in(from) {
+                std::fs::rename(from.join(&name), to.join(&name)).unwrap();
+            }
+        }
+
+        fn unmount(&self) {
+            Self::move_all(&self.root, &self.aside);
+        }
+
+        fn mount(&self) {
+            assert!(names_in(&self.root).is_empty(), "written while unmounted");
+            Self::move_all(&self.aside, &self.root);
+        }
+    }
+
+    /// A two-way root that tracks "d/t.txt". On Box "d/t.txt" was changed, and
+    /// "a.txt" and "n/b.txt" are new. The first download ends after the share
+    /// was unmounted; its ID goes to the returned list, like every later one.
+    async fn unmount_during_download() -> (
+        MovedFixture,
+        Share,
+        tempfile::TempDir,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        let f = MovedFixture::new(false, "123").await;
+        f.delete_locally("keep.txt");
+        f.place("ft", Some(&["0", "123", "fd"]));
+        f.place_as("a", "a.txt", IN_ROOT);
+        f.place_as("b", "b.txt", Some(&["0", "123", "fn"]));
+        for file in ["ft", "a", "b"] {
+            let mut files = f.engine.client.test_files.lock().unwrap();
+            files.as_mut().unwrap().get_mut(file).unwrap().sha1 = Some("new".into());
+        }
+        let aside = tempfile::tempdir().unwrap();
+        let share = Share {
+            root: f.root.path().to_path_buf(),
+            aside: aside.path().to_path_buf(),
+        };
+        let fetched = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (share_in_hook, list) = (share.clone(), fetched.clone());
+        *f.engine.client.test_content.lock().unwrap() = Some(Box::new(move |id| {
+            let mut list = list.lock().unwrap();
+            if list.is_empty() {
+                share_in_hook.unmount();
+            }
+            list.push(id.to_string());
+            b"from box".to_vec()
+        }));
+        (f, share, aside, fetched)
+    }
+
+    fn changed_box_folders() -> Vec<(&'static str, Vec<crate::box_api::types::BoxItem>)> {
+        let item = |kind: &str, id: &str, name: &str| {
+            serde_json::from_value(serde_json::json!({
+                "type": kind, "id": id, "name": name, "size": 8, "sha1": "new"
+            }))
+            .unwrap()
+        };
+        vec![
+            (
+                "123",
+                vec![
+                    item("file", "a", "a.txt"),
+                    item("folder", "fd", "d"),
+                    item("folder", "fn", "n"),
+                ],
+            ),
+            ("fd", vec![item("file", "ft", "t.txt")]),
+            ("fn", vec![item("file", "b", "b.txt")]),
+        ]
+    }
+
+    impl MovedFixture {
+        fn box_lists(&self, folders: Vec<(&str, Vec<crate::box_api::types::BoxItem>)>) {
+            *self.engine.client.test_folders.lock().unwrap() = Some(
+                folders
+                    .into_iter()
+                    .map(|(id, items)| (id.to_string(), items))
+                    .collect(),
+            );
+        }
+
+        /// The rows with what a wrong record or a failure would change.
+        async fn rows(&self) -> Vec<(String, String, Option<String>, Option<String>)> {
+            let rows = state::get_all_for_root(&self.engine.pool, 0).await.unwrap();
+            rows.into_iter()
+                .map(|e| (e.relative_path, e.sync_status, e.remote_sha1, e.last_error))
+                .collect()
+        }
+
+        /// The state after the changes of `changed_box_folders` arrived.
+        async fn assert_has_the_box_changes(&self) {
+            let p = self.root.path();
+            for path in ["a.txt", "d/t.txt", "n/b.txt"] {
+                assert_eq!(std::fs::read(p.join(path)).unwrap(), b"from box", "{path}");
+            }
+            let all = ["a.txt", "d", "d/t.txt", "n", "n/b.txt"];
+            assert_eq!(self.tracked().await, all);
+        }
+    }
+
+    /// The share is unmounted while a full pass downloads. A file written
+    /// into the empty mount point would make the root look mounted, and the
+    /// next pass would delete every other file on Box.
+    #[tokio::test]
+    async fn pass_writes_nothing_into_a_root_unmounted_during_a_download() {
+        let (f, share, _aside, fetched) = unmount_during_download().await;
+        f.box_lists(changed_box_folders());
+        let before = f.rows().await;
+
+        let out = f.engine.sync_root(0).await;
+        assert!(out.is_err(), "{out:?}");
+        assert_eq!(names_in(f.root.path()), Vec::<String>::new());
+        assert_eq!(fetched.lock().unwrap().len(), 1, "the pass must stop");
+        assert_eq!(f.rows().await, before);
+
+        // The share is back before the next pass: that one does it all.
+        share.mount();
+        f.engine.sync_root(0).await.unwrap();
+        f.assert_has_the_box_changes().await;
+        assert_eq!(f.writes(), Vec::<String>::new());
+    }
+
+    /// The same for an event. Box does not send it again, so a full pass has
+    /// to find the change once the share is back.
+    #[tokio::test]
+    async fn event_writes_nothing_into_a_root_unmounted_during_a_download() {
+        for (id, name, parent) in [("a", "a.txt", "123"), ("ft", "t.txt", "fd")] {
+            let (f, share, _aside, _) = unmount_during_download().await;
+            f.box_lists(changed_box_folders());
+            let before = f.rows().await;
+            let ev = super::RemoteEvent {
+                event_type: "ITEM_UPLOAD".into(),
+                box_id: Some(id.into()),
+                name: Some(name.into()),
+                parent_id: Some(parent.into()),
+            };
+            let out = f.engine.sync_remote_change(0, &ev).await;
+            assert!(out.is_err(), "{name}: {out:?}");
+            assert_eq!(names_in(f.root.path()), Vec::<String>::new(), "{name}");
+            assert_eq!(f.rows().await, before, "{name}");
+
+            // Still unmounted: the next pass suspends the root.
+            f.engine.sync_root(0).await.unwrap();
+            assert!(state::is_suspended(&f.engine.pool, 0).await.unwrap());
+            assert_eq!(f.rows().await, before, "{name}");
+            let deletes = |w: &String| w.starts_with("delete");
+            assert!(!f.writes().iter().any(deletes), "{name}");
+
+            share.mount();
+            let resumed = f.engine.resume_root(0).await.unwrap();
+            assert!(matches!(resumed, super::ResumeOutcome::Resumed));
+            f.engine.sync_root(0).await.unwrap();
+            f.assert_has_the_box_changes().await;
+        }
+    }
+
+    /// A new folder and a conflict copy, with the root folder empty or gone.
+    #[tokio::test]
+    async fn no_folder_or_conflict_copy_goes_into_an_unmounted_root() {
+        use super::SyncAction;
+        for gone in [false, true] {
+            let (f, share, _aside, _) = unmount_during_download().await;
+            let before = f.rows().await;
+            let conflict = SyncAction::Conflict {
+                relative_path: "d/t.txt".into(),
+                box_id: "ft".into(),
+            };
+            let create = SyncAction::CreateLocalDir {
+                relative_path: "n".into(),
+            };
+            let folder = super::RemoteEntry {
+                is_dir: true,
+                ..remote_entry("n", "fn", "2025-01-01T00:00:00Z")
+            };
+            let p = f.root.path();
+            // The hook unmounts the share during this download.
+            let out = f
+                .engine
+                .execute_single_action(0, &conflict, p, None, None)
+                .await;
+            assert!(out.is_err(), "{out:?}");
+            assert_eq!(names_in(p), Vec::<String>::new());
+            if gone {
+                std::fs::remove_dir(p).unwrap();
+            }
+            for (action, remote) in [(&conflict, None), (&create, Some(&folder))] {
+                let out = f
+                    .engine
+                    .execute_single_action(0, action, p, remote, None)
+                    .await;
+                assert!(out.is_err(), "{action:?}: {out:?}");
+            }
+            assert_eq!(p.exists(), !gone);
+            assert_eq!(f.rows().await, before);
+            if gone {
+                std::fs::create_dir(p).unwrap();
+            }
+            share.mount();
+        }
+    }
+
+    /// The first sync of a root starts with an empty or missing folder.
+    #[tokio::test]
+    async fn first_sync_downloads_into_an_empty_root() {
+        for gone in [false, true] {
+            let f = MovedFixture::new(false, "123").await;
+            f.delete_locally("keep.txt");
+            f.delete_locally("d");
+            f.engine.forget_at_and_below(0, "d").await.unwrap();
+            f.place("ft", Some(&["0", "123", "fd"]));
+            f.place_as("a", "a.txt", IN_ROOT);
+            f.place_as("b", "b.txt", Some(&["0", "123", "fn"]));
+            *f.engine.client.test_content.lock().unwrap() =
+                Some(Box::new(|_| b"from box".to_vec()));
+            f.box_lists(changed_box_folders());
+            if gone {
+                std::fs::remove_dir(f.root.path()).unwrap();
+            }
+            f.engine.sync_root(0).await.unwrap();
+            f.assert_has_the_box_changes().await;
         }
     }
 

@@ -35,7 +35,13 @@ pub struct BoxClient {
     /// Folder names that a test makes `create_folder` fail for.
     #[cfg(test)]
     pub(crate) test_refused_folders: std::sync::Mutex<Vec<String>>,
+    /// Gives the content of a file by its ID in place of Box.
+    #[cfg(test)]
+    pub(crate) test_content: std::sync::Mutex<Option<TestContent>>,
 }
+
+#[cfg(test)]
+pub(crate) type TestContent = Box<dyn FnMut(&str) -> Vec<u8> + Send>;
 
 impl BoxClient {
     pub fn new(token_manager: Arc<TokenManager>) -> Self {
@@ -60,6 +66,8 @@ impl BoxClient {
             test_writes: std::sync::Mutex::new(None),
             #[cfg(test)]
             test_refused_folders: std::sync::Mutex::new(Vec::new()),
+            #[cfg(test)]
+            test_content: std::sync::Mutex::new(None),
         }
     }
 

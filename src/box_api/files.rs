@@ -2,7 +2,6 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use reqwest::Method;
-use tokio::io::AsyncWriteExt;
 
 use super::client::BoxClient;
 use super::types::{
@@ -44,30 +43,20 @@ impl BoxClient {
         resp.json().await.context("Failed to parse file response")
     }
 
-    /// Download a file to a local path (atomic: writes to .tmp then renames).
-    pub async fn download_file(&self, file_id: &str, dest: &Path) -> Result<()> {
+    /// Fetch the content of a file.
+    pub async fn download_file(&self, file_id: &str) -> Result<Vec<u8>> {
+        #[cfg(test)]
+        if let Some(content) = self.test_content.lock().unwrap().as_mut() {
+            return Ok(content(file_id));
+        }
+
         let resp = self
             .api_request(Method::GET, &format!("/files/{file_id}/content"))
             .send()
             .await
             .with_context(|| format!("Failed to download file {file_id}"))?;
-
-        let tmp_path = dest.with_extension("boxyncd.tmp");
-
-        let mut file = tokio::fs::File::create(&tmp_path)
-            .await
-            .with_context(|| format!("Failed to create temp file: {}", tmp_path.display()))?;
-
         let bytes = resp.bytes().await.context("Failed to read download body")?;
-        file.write_all(&bytes).await?;
-        file.flush().await?;
-        drop(file);
-
-        tokio::fs::rename(&tmp_path, dest)
-            .await
-            .with_context(|| format!("Failed to rename temp file to {}", dest.display()))?;
-
-        Ok(())
+        Ok(bytes.into())
     }
 
     /// Upload a new file to Box. Automatically chooses direct or chunked upload.
