@@ -938,7 +938,20 @@ async fn run_dry_run(cfg: &config::Config) -> i32 {
         );
 
         // Local path check
-        let local_ok = if root.local_path.is_dir() {
+        let local_ok = if root.is_upload_only() && root.local_path.is_dir() {
+            // boxyncd writes no synced file here, so probe reading only.
+            match std::fs::read_dir(&root.local_path) {
+                Ok(_) => {
+                    println!("  Local path:    ok (exists, readable)");
+                    true
+                }
+                Err(_) => {
+                    println!("  Local path:    FAIL (directory exists but is not readable)");
+                    errors += 1;
+                    false
+                }
+            }
+        } else if root.local_path.is_dir() {
             // Probe writability by creating and removing a temp file
             let probe = root.local_path.join(".boxyncd-dry-run-probe");
             match std::fs::File::create(&probe) {
@@ -1104,10 +1117,14 @@ async fn run_resume(
             }
             Ok(sync::ResumeReport::RefusedMissing(n)) => {
                 had_refusal = true;
+                let from_box = if cfg.sync[idx as usize].is_upload_only() {
+                    String::new()
+                } else {
+                    format!(", or use `{} resume --from-box`", cfg.cli_prefix())
+                };
                 eprintln!(
                     "refused: {path} — {n} tracked file(s) still missing locally. \
-                     Restore the folder fully, or use `{} resume --from-box`.",
-                    cfg.cli_prefix()
+                     Restore the folder fully{from_box}."
                 );
             }
             Ok(sync::ResumeReport::RefusedModified(files)) => {
@@ -1118,6 +1135,10 @@ async fn run_resume(
                     files.len(),
                     files
                 );
+            }
+            Ok(sync::ResumeReport::RefusedUploadOnly) => {
+                had_refusal = true;
+                eprintln!("root {path} is upload-only; use resume without --from-box");
             }
             Err(e) => {
                 had_refusal = true;
@@ -1194,6 +1215,27 @@ mod tests {
             kind("boxyncd-filter.txt").await,
             LocalChangeKind::Path("boxyncd-filter.txt".into())
         );
+    }
+
+    #[tokio::test]
+    async fn resume_from_box_fails_for_upload_only_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let _ = rustls_graviola::default_provider().install_default();
+        let mut cfg = config::auth_only_config();
+        cfg.auth.token_path = Some(dir.path().join("tokens.json"));
+        cfg.sync.push(
+            toml::from_str("local_path='/s'\nbox_folder_id='1'\ndirection='upload'").unwrap(),
+        );
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let tokens = Arc::new(auth::TokenManager::new(&cfg).unwrap());
+        let client = Arc::new(box_api::BoxClient::new(tokens));
+        let engine = sync::SyncEngine::new(pool.clone(), client, cfg.clone());
+
+        sync::state::suspend(&pool, 0, "test").await.unwrap();
+        let exit = run_resume(&engine, &pool, &cfg, None, true).await;
+        assert_eq!(exit, 1);
+        assert!(sync::state::is_suspended(&pool, 0).await.unwrap());
     }
 
     #[test]

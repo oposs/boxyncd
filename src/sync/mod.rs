@@ -10,6 +10,7 @@ pub mod state;
 pub mod trash;
 mod uploader;
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -18,7 +19,7 @@ use sqlx::SqlitePool;
 use tokio::sync::Semaphore;
 
 use crate::box_api::BoxClient;
-use crate::config::Config;
+use crate::config::{Config, SyncRoot};
 use crate::util::{hash, path as sync_path};
 use filter::{PathFilter, Side, Verdict};
 
@@ -65,6 +66,8 @@ pub enum ResumeReport {
     /// Refused: these tracked files exist locally but differ from the last
     /// known baseline, so re-pulling from Box would silently overwrite them.
     RefusedModified(Vec<String>),
+    /// Refused: Box is never the source of an upload-only root.
+    RefusedUploadOnly,
 }
 
 impl From<ResumeOutcome> for ResumeReport {
@@ -163,7 +166,11 @@ impl SyncEngine {
                     .collect();
 
                 // 3. Walk the local tree
-                let (mut local_tree, local_unsynced) = self
+                let LocalWalk {
+                    entries: mut local_tree,
+                    unsynced: local_unsynced,
+                    unreadable,
+                } = self
                     .walk_local_tree(base_path, &local_filter, &db_by_path, true)
                     .await?;
                 local_filter.prune_pass_through(&mut local_tree, &mut remote_tree);
@@ -178,7 +185,12 @@ impl SyncEngine {
                 // 4. Reconcile (no execution)
                 let actions =
                     reconciler::reconcile(&local_tree, &remote_tree, &db_entries, root.direction());
-                Ok(actions)
+                Ok(keep_unreadable_on_box(
+                    root,
+                    actions,
+                    &unreadable,
+                    &db_entries,
+                ))
             }
             .await;
 
@@ -246,7 +258,20 @@ impl SyncEngine {
         let already_suspended = state::is_suspended(&self.pool, root_index).await?;
         let has_content = root_has_content_at(base_path, &local_filter, self.charset()).await;
 
-        match reconciler::evaluate_root_guard(db_count, already_suspended, has_content) {
+        match reconciler::evaluate_root_guard(
+            db_count,
+            already_suspended,
+            has_content,
+            root.direction(),
+        ) {
+            reconciler::RootGuard::Wait(reason) => {
+                tracing::error!(
+                    root = %base_path.display(),
+                    reason = %reason,
+                    "not syncing: waiting for the local folder"
+                );
+                return Ok(SyncOutcome::default());
+            }
             reconciler::RootGuard::Suspend(reason) => {
                 if !already_suspended {
                     tracing::error!(
@@ -274,8 +299,9 @@ impl SyncEngine {
         }
 
         // Ensure local root directory exists — ONLY on first-ever sync. Never
-        // recreate a vanished root that was synced before (guard handled that).
-        if db_count == 0 {
+        // recreate a vanished root that was synced before (guard handled that),
+        // and never create an upload-only root: Box has nothing to put there.
+        if db_count == 0 && !root.is_upload_only() {
             tokio::fs::create_dir_all(base_path)
                 .await
                 .with_context(|| format!("Failed to create sync root: {}", base_path.display()))?;
@@ -297,7 +323,11 @@ impl SyncEngine {
 
         // 3. Walk the local tree (skips SHA1 for files unchanged since last sync)
         tracing::debug!("walking local tree");
-        let (mut local_tree, local_unsynced) = self
+        let LocalWalk {
+            entries: mut local_tree,
+            unsynced: local_unsynced,
+            unreadable,
+        } = self
             .walk_local_tree(base_path, &local_filter, &db_by_path, true)
             .await?;
         local_filter.prune_pass_through(&mut local_tree, &mut remote_tree);
@@ -313,6 +343,7 @@ impl SyncEngine {
         // 4. Reconcile
         let actions =
             reconciler::reconcile(&local_tree, &remote_tree, &db_entries, root.direction());
+        let actions = keep_unreadable_on_box(root, actions, &unreadable, &db_entries);
         let mut outcome = if actions.is_empty() {
             tracing::info!("everything in sync");
             SyncOutcome::default()
@@ -344,9 +375,12 @@ impl SyncEngine {
     /// match Box's `content_modified_at`.  Keeps the older timestamp, pushing it
     /// to whichever side is newer.  This handles files that were synced before
     /// timestamp preservation was added.
+    ///
+    /// In an upload-only root the local timestamp is never changed; only a
+    /// newer one on Box is set back.
     async fn fixup_timestamps(
         &self,
-        _root_index: i64,
+        root_index: i64,
         base_path: &Path,
         db_entries: &[SyncEntry],
         remote_tree: &[RemoteEntry],
@@ -361,6 +395,7 @@ impl SyncEngine {
             .map(|e| (e.relative_path.as_str(), e))
             .collect();
 
+        let upload_only = self.config.sync[root_index as usize].is_upload_only();
         let mut outcome = SyncOutcome::default();
         let mut fixed = 0u64;
 
@@ -394,6 +429,9 @@ impl SyncEngine {
             let path = &db.relative_path;
 
             if remote_ts < local_ts {
+                if upload_only {
+                    continue;
+                }
                 // Remote is older — set local mtime to match
                 let full_path = sync_path::local_path(base_path, path, self.charset());
                 let ts_str = remote.modified_at.as_deref().unwrap_or_default();
@@ -416,11 +454,14 @@ impl SyncEngine {
             } else {
                 // Local is older — push to Box
                 if let Some(ref box_id) = db.box_id {
-                    self.client
-                        .update_file_info(box_id, &local.modified_at)
-                        .await?;
+                    let new_time = if upload_only {
+                        whole_seconds(&local_ts)
+                    } else {
+                        local.modified_at.clone()
+                    };
+                    self.client.update_file_info(box_id, &new_time).await?;
                     let mut entry = db.clone();
-                    entry.remote_modified_at = Some(local.modified_at.clone());
+                    entry.remote_modified_at = Some(new_time);
                     state::upsert(&self.pool, &entry).await?;
                     outcome.modified_remote = true;
                     fixed += 1;
@@ -500,21 +541,19 @@ impl SyncEngine {
         filter: &PathFilter,
         db_by_path: &std::collections::HashMap<&'a str, &'a SyncEntry>,
         hash_unknown: bool,
-    ) -> Result<(Vec<LocalEntry>, UnsyncedDirs)> {
-        let mut entries = Vec::new();
-        let mut unsynced = UnsyncedDirs::new();
+    ) -> Result<LocalWalk> {
+        let mut walk = LocalWalk::default();
         self.walk_local_dir(
             base_path,
             base_path,
             String::new(),
             filter,
-            &mut entries,
-            &mut unsynced,
+            &mut walk,
             db_by_path,
             hash_unknown,
         )
         .await?;
-        Ok((entries, unsynced))
+        Ok(walk)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -524,8 +563,7 @@ impl SyncEngine {
         dir: &'a Path,
         dir_rel: String,
         filter: &'a PathFilter,
-        entries: &'a mut Vec<LocalEntry>,
-        unsynced: &'a mut UnsyncedDirs,
+        walk: &'a mut LocalWalk,
         db_by_path: &'a std::collections::HashMap<&'a str, &'a SyncEntry>,
         hash_unknown: bool,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
@@ -540,6 +578,13 @@ impl SyncEngine {
                     Ok(m) => m,
                     Err(e) => {
                         tracing::warn!(path = %path.display(), error = %e, "cannot stat, skipping");
+                        if e.kind() != std::io::ErrorKind::NotFound {
+                            walk.unreadable.insert(sync_path::relative_path(
+                                base_path,
+                                &path,
+                                self.charset(),
+                            )?);
+                        }
                         continue;
                     }
                 };
@@ -547,7 +592,7 @@ impl SyncEngine {
                 // Skip symlinks
                 if meta.is_symlink() {
                     tracing::debug!(path = %path.display(), "skipping symlink");
-                    unsynced.insert(dir_rel.clone());
+                    walk.unsynced.insert(dir_rel.clone());
                     continue;
                 }
 
@@ -565,7 +610,7 @@ impl SyncEngine {
                             path = %relative,
                             "skipping non-UTF-8 name: an entry with the same name in UTF-8 exists"
                         );
-                        unsynced.insert(dir_rel.clone());
+                        walk.unsynced.insert(dir_rel.clone());
                         continue;
                     }
                     tracing::debug!(
@@ -578,12 +623,12 @@ impl SyncEngine {
                 // Check include/exclude rules
                 if !filter.allows(&relative, meta.is_dir()) {
                     tracing::debug!(path = %relative, "filtered out (local)");
-                    unsynced.insert(dir_rel.clone());
+                    walk.unsynced.insert(dir_rel.clone());
                     continue;
                 }
 
                 if meta.is_dir() {
-                    entries.push(LocalEntry {
+                    walk.entries.push(LocalEntry {
                         relative_path: relative.clone(),
                         is_dir: true,
                         sha1: None,
@@ -597,8 +642,7 @@ impl SyncEngine {
                         &path,
                         relative,
                         filter,
-                        entries,
-                        unsynced,
+                        walk,
                         db_by_path,
                         hash_unknown,
                     )
@@ -631,12 +675,18 @@ impl SyncEngine {
                                 tracing::warn!(
                                     path = %relative, error = %e, "SHA-1 failed, skipping"
                                 );
+                                if !e
+                                    .downcast_ref::<std::io::Error>()
+                                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+                                {
+                                    walk.unreadable.insert(relative);
+                                }
                                 continue;
                             }
                         }
                     };
 
-                    entries.push(LocalEntry {
+                    walk.entries.push(LocalEntry {
                         relative_path: relative,
                         is_dir: false,
                         sha1,
@@ -645,7 +695,7 @@ impl SyncEngine {
                     });
                 } else {
                     // A socket, FIFO or device: never synced.
-                    unsynced.insert(dir_rel.clone());
+                    walk.unsynced.insert(dir_rel.clone());
                 }
             }
 
@@ -702,6 +752,17 @@ impl SyncEngine {
         remote_by_path: &std::collections::HashMap<&str, &RemoteEntry>,
         local_tree: &[LocalEntry],
     ) -> Result<SyncOutcome> {
+        let root = &self.config.sync[root_index as usize];
+        if reconciler::refuses_local_write(root.direction(), action) {
+            tracing::error!(
+                root = %root.local_path.display(),
+                path = action_path(action).unwrap_or(""),
+                action = ?action,
+                "refused: upload-only root never writes locally"
+            );
+            return Ok(SyncOutcome::default());
+        }
+
         let mut outcome = SyncOutcome::default();
         match action {
             SyncAction::Download {
@@ -768,7 +829,6 @@ impl SyncEngine {
 
             SyncAction::DeleteLocal { relative_path } => {
                 let full_path = sync_path::local_path(base_path, relative_path, self.charset());
-                let root = &self.config.sync[root_index as usize];
 
                 let on_disk_dir = tokio::fs::symlink_metadata(&full_path)
                     .await
@@ -1019,7 +1079,8 @@ impl SyncEngine {
                 let is_file = !local.is_some_and(|l| l.is_dir);
 
                 // Timestamp consolidation for files: keep the older timestamp
-                // on both sides so mtime stays consistent.
+                // on both sides so mtime stays consistent. In an upload-only
+                // root the local one always counts.
                 let mut final_local_mtime = local.map(|l| l.modified_at.clone());
                 let mut final_remote_mtime = remote.and_then(|r| r.modified_at.clone());
 
@@ -1035,7 +1096,21 @@ impl SyncEngine {
                         }),
                     )
                 {
-                    if remote_ts < local_ts {
+                    if root.is_upload_only() {
+                        // Box keeps whole seconds: a finer difference is none.
+                        if local_ts.timestamp() != remote_ts.timestamp()
+                            && let Some(r) = remote
+                        {
+                            let ts_str = whole_seconds(&local_ts);
+                            self.client.update_file_info(&r.box_id, &ts_str).await?;
+                            final_remote_mtime = Some(ts_str);
+                            outcome.modified_remote = true;
+                            tracing::debug!(
+                                path = %relative_path,
+                                "set remote mtime to the local timestamp"
+                            );
+                        }
+                    } else if remote_ts < local_ts {
                         // Remote is older — pull it to local
                         let full_path =
                             sync_path::local_path(base_path, relative_path, self.charset());
@@ -1340,10 +1415,11 @@ impl SyncEngine {
             .await
     }
 
-    /// The vanished-root gate of a targeted local change: false when the
-    /// root is suspended or gets suspended now.
+    /// The vanished-root gate of a targeted change: false when the root is
+    /// suspended, gets suspended now, or waits for its local folder.
     async fn targeted_guard(&self, root_index: i64) -> Result<bool> {
-        let base_path = &self.config.sync[root_index as usize].local_path;
+        let root = &self.config.sync[root_index as usize];
+        let base_path = &root.local_path;
         // --- Vanished-root safety gate: never propagate a targeted deletion
         // when the whole root has vanished. First rm -rf event trips + suspends;
         // subsequent events see the suspended flag and skip cheaply. ---
@@ -1358,28 +1434,36 @@ impl SyncEngine {
             return Ok(false);
         };
         let has_content = root_has_content_at(base_path, &local_filter, self.charset()).await;
-        if let reconciler::RootGuard::Suspend(reason) =
-            reconciler::evaluate_root_guard(db_count, false, has_content)
-        {
-            tracing::error!(
-                root = %base_path.display(),
-                tracked = db_count,
-                reason = %reason,
-                fix = %format!("{} resume", self.config.cli_prefix()),
-                "SUSPENDING sync root from targeted change: local folder vanished/empty. \
-                 Run the fix command after restoring it."
-            );
-            state::suspend(&self.pool, root_index, &reason).await?;
-            if !state::alert_written(&self.pool, root_index).await?
-                && self
-                    .write_alert_files(root_index, db_count, &reason, &local_filter)
-                    .await
-            {
-                state::mark_alert_written(&self.pool, root_index).await?;
+        match reconciler::evaluate_root_guard(db_count, false, has_content, root.direction()) {
+            reconciler::RootGuard::Ok => Ok(true),
+            reconciler::RootGuard::Wait(reason) => {
+                tracing::error!(
+                    root = %base_path.display(),
+                    reason = %reason,
+                    "not syncing a single change: waiting for the local folder"
+                );
+                Ok(false)
             }
-            return Ok(false);
+            reconciler::RootGuard::Suspend(reason) => {
+                tracing::error!(
+                    root = %base_path.display(),
+                    tracked = db_count,
+                    reason = %reason,
+                    fix = %format!("{} resume", self.config.cli_prefix()),
+                    "SUSPENDING sync root from targeted change: local folder vanished/empty. \
+                     Run the fix command after restoring it."
+                );
+                state::suspend(&self.pool, root_index, &reason).await?;
+                if !state::alert_written(&self.pool, root_index).await?
+                    && self
+                        .write_alert_files(root_index, db_count, &reason, &local_filter)
+                        .await
+                {
+                    state::mark_alert_written(&self.pool, root_index).await?;
+                }
+                Ok(false)
+            }
         }
-        Ok(true)
     }
 
     /// Sync one local path that passed the filter and the vanished-root gate.
@@ -1395,7 +1479,7 @@ impl SyncEngine {
         let db_entry = state::get_by_path(&self.pool, root_index, relative_path).await?;
 
         // 2. Local state
-        let local = self.stat_local_entry(base_path, relative_path).await?;
+        let local = self.stat_local_entry(root_index, relative_path).await?;
 
         // 3. Remote state
         let remote = if let Some(ref db) = db_entry
@@ -1485,6 +1569,14 @@ impl SyncEngine {
 
         // 2. DB baseline (needed before remote lookup to pick the right API)
         let db_entry = state::get_by_path(&self.pool, root_index, &relative_path).await?;
+        if is_stale_trash_event(root, event, db_entry.as_ref()) {
+            tracing::debug!(
+                path = %relative_path,
+                box_id = ?event.box_id,
+                "trash event of an older Box item, skipping"
+            );
+            return Ok(SyncOutcome::default());
+        }
 
         // 3. Remote state
         let remote = if event.event_type == "ITEM_TRASH" {
@@ -1505,7 +1597,7 @@ impl SyncEngine {
         };
 
         // 4. Local state
-        let local = self.stat_local_entry(base_path, &relative_path).await?;
+        let local = self.stat_local_entry(root_index, &relative_path).await?;
 
         // 5. Reconcile
         let action = reconciler::reconcile_entry(
@@ -1537,14 +1629,20 @@ impl SyncEngine {
     /// Stat a single local file and build a `LocalEntry` (None if it doesn't exist).
     /// Returns Err on transient failures (e.g. SHA1 I/O error on an existing file)
     /// so the caller skips this sync attempt instead of treating it as a deletion.
+    /// In an upload-only root that includes every stat error that does not say
+    /// the path is absent.
     async fn stat_local_entry(
         &self,
-        base_path: &Path,
+        root_index: i64,
         relative_path: &str,
     ) -> Result<Option<LocalEntry>> {
-        let full_path = sync_path::local_path(base_path, relative_path, self.charset());
+        let root = &self.config.sync[root_index as usize];
+        let full_path = sync_path::local_path(&root.local_path, relative_path, self.charset());
         let meta = match tokio::fs::symlink_metadata(&full_path).await {
             Ok(m) => m,
+            Err(e) if root.is_upload_only() && !means_absent(&e) => {
+                return Err(e).with_context(|| format!("Cannot stat {}", full_path.display()));
+            }
             Err(_) => return Ok(None), // truly doesn't exist
         };
 
@@ -1943,9 +2041,16 @@ impl SyncEngine {
     ) -> Result<bool> {
         let rel = &entry.relative_path;
         let full_path = sync_path::local_path(base_path, rel, self.charset());
-        if tokio::fs::symlink_metadata(&full_path).await.is_ok() {
-            tracing::info!(path = %rel, "kept on Box: it exists locally");
-            return Ok(false);
+        let upload_only = self.config.sync[entry.sync_root_index as usize].is_upload_only();
+        match tokio::fs::symlink_metadata(&full_path).await {
+            Ok(_) => {
+                tracing::info!(path = %rel, "kept on Box: it exists locally");
+                return Ok(false);
+            }
+            Err(e) if upload_only && !means_absent(&e) => {
+                return Err(e).with_context(|| format!("Cannot stat {}", full_path.display()));
+            }
+            Err(_) => {}
         }
         let Some(box_id) = entry.box_id.as_deref() else {
             state::delete_entry(&self.pool, entry.id).await?;
@@ -2039,6 +2144,20 @@ impl SyncEngine {
         let root = &self.config.sync[root_index as usize];
         let base_path = &root.local_path;
         let now = chrono::Utc::now().to_rfc3339();
+        let cli = self.config.cli_prefix();
+        // An upload-only root never takes anything from Box.
+        let from_box = if root.is_upload_only() {
+            String::new()
+        } else {
+            format!(
+                "\x20 B) If the local copy is gone or incomplete and you want Box\n\
+                 \x20    to restore what's missing:\n\
+                 \x20        {cli} resume --from-box\n\
+                 \x20    (re-downloads missing files from Box, keeps any extra\n\
+                 \x20     local files; refused if a present file has local edits.)\n\n\
+                 Neither recovery option above deletes anything on Box.\n"
+            )
+        };
         let body = format!(
             "============================================================\n\
              \x20 BOXYNCD SAFETY ALERT — SYNC PAUSED FOR THIS FOLDER\n\
@@ -2055,12 +2174,7 @@ impl SyncEngine {
              \x20 A) Restore the folder so it contains ALL its files, then:\n\
              \x20        {cli} resume\n\
              \x20    (refused unless every file boxyncd tracks is present.)\n\n\
-             \x20 B) If the local copy is gone or incomplete and you want Box\n\
-             \x20    to restore what's missing:\n\
-             \x20        {cli} resume --from-box\n\
-             \x20    (re-downloads missing files from Box, keeps any extra\n\
-             \x20     local files; refused if a present file has local edits.)\n\n\
-             Neither recovery option above deletes anything on Box.\n\
+             {from_box}\
              Reason: {reason}\n\
              Paused at {now}.\n\
              ============================================================\n",
@@ -2068,7 +2182,6 @@ impl SyncEngine {
             count = tracked_count,
             reason = reason,
             now = now,
-            cli = self.config.cli_prefix(),
         );
 
         write_local_alert(base_path, &body, local_filter, self.charset()).await;
@@ -2141,13 +2254,17 @@ impl SyncEngine {
         Ok(ResumeOutcome::Resumed)
     }
 
-    /// Mode B resume: re-download from Box. Refuses if any present tracked file
+    /// Mode B resume: re-download from Box. Refuses an upload-only root, which
+    /// never takes anything from Box, and refuses if any present tracked file
     /// has local edits. Otherwise deletes alert files, resets the baseline
     /// (sync_entries + stream_position), clears suspension, and re-syncs — which
     /// (with an empty baseline) can only Download/Upload, never DeleteRemote.
     pub async fn resume_root_from_box(&self, root_index: i64) -> Result<ResumeReport> {
         let root = &self.config.sync[root_index as usize];
         let base_path = &root.local_path;
+        if root.is_upload_only() {
+            return Ok(ResumeReport::RefusedUploadOnly);
+        }
         let entries = state::get_all_for_root(&self.pool, root_index).await?;
 
         let modified = locally_modified_files(base_path, &entries, self.charset()).await;
@@ -2246,6 +2363,33 @@ fn failed_below(failed: &[String], rel: &str) -> bool {
     })
 }
 
+/// Whether, in an upload-only root, a trash event is about another Box item
+/// than the one tracked at its path. Such an event is often the echo of
+/// boxyncd's own delete; taking the tracked item for gone would upload the
+/// file over it.
+fn is_stale_trash_event(root: &SyncRoot, event: &RemoteEvent, tracked: Option<&SyncEntry>) -> bool {
+    root.is_upload_only()
+        && event.event_type == "ITEM_TRASH"
+        && matches!(
+            (event.box_id.as_deref(), tracked.and_then(|t| t.box_id.as_deref())),
+            (Some(trashed), Some(current)) if trashed != current
+        )
+}
+
+/// Whether a stat error means that there is nothing at the path.
+fn means_absent(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
+}
+
+/// A time in the form Box accepts for a file: UTC, no fractional seconds.
+fn whole_seconds(time: &chrono::DateTime<chrono::FixedOffset>) -> String {
+    time.to_utc()
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
 /// The entries strictly below folder `rel`, deepest first.
 fn tracked_below(entries: Vec<SyncEntry>, rel: &str) -> Vec<SyncEntry> {
     let prefix = format!("{rel}/");
@@ -2260,6 +2404,27 @@ fn tracked_below(entries: Vec<SyncEntry>, rel: &str) -> Vec<SyncEntry> {
             .then_with(|| a.relative_path.cmp(&b.relative_path))
     });
     below
+}
+
+/// For an upload-only root, drop the actions that would remove an unreadable
+/// local path from Box, and log each such path.
+fn keep_unreadable_on_box(
+    root: &SyncRoot,
+    actions: Vec<SyncAction>,
+    unreadable: &HashSet<String>,
+    db_entries: &[SyncEntry],
+) -> Vec<SyncAction> {
+    if !root.is_upload_only() {
+        return actions;
+    }
+    for path in unreadable {
+        tracing::warn!(
+            root = %root.local_path.display(),
+            path = %path,
+            "cannot read the local path, a copy on Box is kept as it is"
+        );
+    }
+    reconciler::keep_unreadable(actions, unreadable, db_entries)
 }
 
 /// Extract the relative path from a SyncAction, if applicable.
@@ -2471,6 +2636,15 @@ async fn locally_modified_files(
 /// something boxyncd does not sync.
 pub(crate) type UnsyncedDirs = std::collections::HashSet<String>;
 
+/// What a walk of the local tree found.
+#[derive(Default)]
+pub(crate) struct LocalWalk {
+    pub(crate) entries: Vec<LocalEntry>,
+    unsynced: UnsyncedDirs,
+    /// Paths that exist but could not be read.
+    unreadable: HashSet<String>,
+}
+
 /// One listed remote folder.
 struct RemoteListing {
     prefix: String,
@@ -2623,6 +2797,7 @@ mod guard_tests {
     }
 
     use super::reconciler::{RootGuard, evaluate_root_guard};
+    use crate::config::Direction;
 
     #[tokio::test]
     async fn synced_then_emptied_root_suspends() {
@@ -2630,7 +2805,7 @@ mod guard_tests {
         // Simulate: DB has 5 entries, root now empty.
         let has_content =
             root_has_content_at(dir.path(), &local_filter(&[], &[]), Default::default()).await;
-        let guard = evaluate_root_guard(5, false, has_content);
+        let guard = evaluate_root_guard(5, false, has_content, Direction::Both);
         assert!(matches!(guard, RootGuard::Suspend(_)));
     }
 
@@ -2642,7 +2817,7 @@ mod guard_tests {
             .unwrap();
         let has_content =
             root_has_content_at(dir.path(), &local_filter(&[], &[]), Default::default()).await;
-        let guard = evaluate_root_guard(5, false, has_content);
+        let guard = evaluate_root_guard(5, false, has_content, Direction::Both);
         assert!(matches!(guard, RootGuard::Ok));
     }
 
@@ -2810,7 +2985,7 @@ mod guard_tests {
             .walk_local_tree(p, &default_filter(), &db, true)
             .await
             .unwrap()
-            .0
+            .entries
             .into_iter()
             .map(|e| e.relative_path)
             .collect();
@@ -2845,7 +3020,7 @@ mod guard_tests {
             .walk_local_tree(p, &filter, &std::collections::HashMap::new(), true)
             .await
             .unwrap()
-            .0
+            .entries
             .into_iter()
             .map(|e| (e.relative_path, e.is_dir))
             .collect();
@@ -2876,10 +3051,11 @@ mod guard_tests {
         let filter = super::PathFilter::new(&sr, super::Side::Local);
 
         let engine = offline_engine(mem_pool().await, tokens.path());
-        let (_, unsynced) = engine
+        let unsynced = engine
             .walk_local_tree(p, &filter, &std::collections::HashMap::new(), true)
             .await
-            .unwrap();
+            .unwrap()
+            .unsynced;
         let mut got: Vec<&str> = unsynced.iter().map(String::as_str).collect();
         got.sort();
         assert_eq!(got, ["k/sub"]);
@@ -3122,6 +3298,368 @@ mod guard_tests {
         assert!(state::is_suspended(&pool, 0).await.unwrap());
         let left: Vec<_> = std::fs::read_dir(root.path()).unwrap().collect();
         assert!(left.is_empty(), "the empty mount point got {left:?}");
+    }
+
+    /// Like `targeted_engine`, for an upload-only root without rules.
+    fn upload_engine(root: &Path, tokens: &Path, pool: sqlx::SqlitePool) -> SyncEngine {
+        let mut cfg = crate::config::auth_only_config();
+        let mut r = root_cfg(&[], &[]);
+        r.local_path = root.to_path_buf();
+        r.box_folder_id = "123".into();
+        r.direction_raw = Some("upload".into());
+        cfg.sync.push(r);
+        offline_engine_with(pool, tokens, cfg)
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn remote_entry(path: &str, box_id: &str, modified_at: &str) -> super::RemoteEntry {
+        super::RemoteEntry {
+            relative_path: path.into(),
+            is_dir: false,
+            box_id: box_id.into(),
+            parent_id: "123".into(),
+            sha1: Some("x".into()),
+            etag: None,
+            size: 1,
+            modified_at: Some(modified_at.into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_root_execute_actions_refuses_download() {
+        use super::SyncAction;
+        let root = tempfile::tempdir().unwrap();
+        let tokens = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.txt"), b"a").unwrap();
+        let engine = upload_engine(root.path(), tokens.path(), mem_pool().await);
+        // Without the guard the download fails too, for want of a Box login,
+        // but only after it has made the folder "d".
+        let actions = [
+            SyncAction::Download {
+                relative_path: "d/x.txt".into(),
+                box_id: "1".into(),
+            },
+            SyncAction::CreateLocalDir {
+                relative_path: "e".into(),
+            },
+            SyncAction::DeleteLocal {
+                relative_path: "a.txt".into(),
+            },
+            SyncAction::Conflict {
+                relative_path: "f/x.txt".into(),
+                box_id: "2".into(),
+            },
+        ];
+        let out = engine
+            .execute_actions(0, &actions, root.path(), &[], &[])
+            .await
+            .unwrap();
+        assert!(!out.modified_remote);
+        assert_eq!(names_in(root.path()), ["a.txt"]);
+    }
+
+    #[tokio::test]
+    async fn upload_root_single_action_refuses_download() {
+        let root = tempfile::tempdir().unwrap();
+        let tokens = tempfile::tempdir().unwrap();
+        let engine = upload_engine(root.path(), tokens.path(), mem_pool().await);
+        let action = super::SyncAction::Download {
+            relative_path: "d/x.txt".into(),
+            box_id: "1".into(),
+        };
+        let out = engine
+            .execute_single_action(0, &action, root.path(), None, None)
+            .await;
+        assert!(out.is_ok(), "a refused action is no failure: {out:?}");
+        assert!(names_in(root.path()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn upload_root_targeted_guard_waits_when_empty() {
+        let root = tempfile::tempdir().unwrap();
+        let tokens = tempfile::tempdir().unwrap();
+        let pool = mem_pool().await;
+        let engine = upload_engine(root.path(), tokens.path(), pool.clone());
+        assert!(!engine.targeted_guard(0).await.unwrap());
+        assert!(!state::is_suspended(&pool, 0).await.unwrap());
+        assert!(names_in(root.path()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn upload_root_sync_root_does_not_create_local_path() {
+        let parent = tempfile::tempdir().unwrap();
+        let tokens = tempfile::tempdir().unwrap();
+        let root = parent.path().join("share");
+        let pool = mem_pool().await;
+        let engine = upload_engine(&root, tokens.path(), pool.clone());
+        let out = engine.sync_root(0).await;
+        assert!(!root.exists());
+        assert!(out.is_ok(), "waiting must not reach Box: {out:?}");
+        assert!(!state::is_suspended(&pool, 0).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn box_event_on_empty_upload_root_does_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let tokens = tempfile::tempdir().unwrap();
+        let pool = mem_pool().await;
+        let engine = upload_engine(root.path(), tokens.path(), pool.clone());
+        for event_type in ["ITEM_UPLOAD", "ITEM_TRASH"] {
+            let ev = super::RemoteEvent {
+                event_type: event_type.into(),
+                box_id: Some("b1".into()),
+                name: Some("f.txt".into()),
+                parent_id: Some("123".into()),
+            };
+            let out = engine.sync_remote_change(0, &ev).await;
+            assert!(out.is_ok(), "{event_type} must not reach Box: {out:?}");
+        }
+        assert!(!state::is_suspended(&pool, 0).await.unwrap());
+        assert_eq!(state::count_for_root(&pool, 0).await.unwrap(), 0);
+        assert!(names_in(root.path()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn upload_root_keeps_local_mtime() {
+        let root = tempfile::tempdir().unwrap();
+        let tokens = tempfile::tempdir().unwrap();
+        let file = root.path().join("a.txt");
+        std::fs::write(&file, b"a").unwrap();
+        let before = std::fs::metadata(&file).unwrap().modified().unwrap();
+        let pool = mem_pool().await;
+        let engine = upload_engine(root.path(), tokens.path(), pool.clone());
+
+        let local = [super::LocalEntry {
+            relative_path: "a.txt".into(),
+            is_dir: false,
+            sha1: Some("x".into()),
+            size: 1,
+            modified_at: chrono::DateTime::<chrono::Utc>::from(before).to_rfc3339(),
+        }];
+        let remote = [remote_entry("a.txt", "b1", "2020-01-01T00:00:00Z")];
+
+        // Recording sends the local time to Box; offline that call fails.
+        let action = super::SyncAction::RecordSynced {
+            relative_path: "a.txt".into(),
+        };
+        let out = engine
+            .execute_single_action(0, &action, root.path(), Some(&remote[0]), Some(&local[0]))
+            .await;
+        assert!(out.is_err(), "the local time must go to Box");
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().modified().unwrap(),
+            before
+        );
+
+        let out = engine
+            .fixup_timestamps(0, root.path(), &[entry("a.txt")], &remote, &local)
+            .await
+            .unwrap();
+        assert!(!out.modified_remote);
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().modified().unwrap(),
+            before
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_root_records_equal_seconds_without_a_box_call() {
+        let root = tempfile::tempdir().unwrap();
+        let tokens = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.txt"), b"a").unwrap();
+        let pool = mem_pool().await;
+        let engine = upload_engine(root.path(), tokens.path(), pool.clone());
+        let local = super::LocalEntry {
+            relative_path: "a.txt".into(),
+            is_dir: false,
+            sha1: Some("x".into()),
+            size: 1,
+            modified_at: "2025-01-01T00:00:00.123456789+00:00".into(),
+        };
+        let remote = remote_entry("a.txt", "b1", "2024-12-31T16:00:00-08:00");
+        let action = super::SyncAction::RecordSynced {
+            relative_path: "a.txt".into(),
+        };
+        engine
+            .execute_single_action(0, &action, root.path(), Some(&remote), Some(&local))
+            .await
+            .unwrap();
+        assert!(
+            state::get_by_path(&pool, 0, "a.txt")
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    /// Set mode 000 on `path`; false when it can be read anyway (as root).
+    fn make_unreadable(path: &Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::File::open(path).is_err()
+    }
+
+    #[tokio::test]
+    async fn upload_root_keeps_unreadable_file_on_box() {
+        let root = tempfile::tempdir().unwrap();
+        let tokens = tempfile::tempdir().unwrap();
+        let p = root.path();
+        std::fs::create_dir(p.join("d")).unwrap();
+        std::fs::write(p.join("d/a.txt"), b"a").unwrap();
+        std::fs::write(p.join("b.txt"), b"b").unwrap();
+        if !make_unreadable(&p.join("d/a.txt")) {
+            return;
+        }
+        let engine = upload_engine(p, tokens.path(), mem_pool().await);
+        let walk = engine
+            .walk_local_tree(
+                p,
+                &default_filter(),
+                &std::collections::HashMap::new(),
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            walk.unreadable.iter().collect::<Vec<_>>(),
+            ["d/a.txt"],
+            "only the unreadable file is reported"
+        );
+
+        let time = "2025-01-01T00:00:00Z";
+        let remote = [
+            remote_entry("d/a.txt", "b1", time),
+            remote_entry("gone.txt", "b2", time),
+        ];
+        let db = [entry("d/a.txt"), entry("gone.txt")];
+        let deleted_on_box = |root: &crate::config::SyncRoot| -> Vec<String> {
+            let actions =
+                super::reconciler::reconcile(&walk.entries, &remote, &db, root.direction());
+            super::keep_unreadable_on_box(root, actions, &walk.unreadable, &db)
+                .into_iter()
+                .filter_map(|a| match a {
+                    super::SyncAction::DeleteRemote { relative_path, .. } => Some(relative_path),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut r = root_cfg(&[], &[]);
+        assert_eq!(deleted_on_box(&r), ["d/a.txt", "gone.txt"]);
+        r.direction_raw = Some("upload".into());
+        assert_eq!(deleted_on_box(&r), ["gone.txt"]);
+    }
+
+    #[tokio::test]
+    async fn upload_root_stat_error_is_not_a_delete() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let tokens = tempfile::tempdir().unwrap();
+        let p = root.path();
+        std::fs::create_dir(p.join("d")).unwrap();
+        std::fs::write(p.join("d/a.txt"), b"a").unwrap();
+        std::fs::write(p.join("file"), b"f").unwrap();
+        let upload = upload_engine(p, tokens.path(), mem_pool().await);
+        let both = targeted_engine(p, tokens.path(), &[], &[], mem_pool().await);
+
+        for absent in ["nope", "file/below"] {
+            assert!(
+                upload.stat_local_entry(0, absent).await.unwrap().is_none(),
+                "{absent}"
+            );
+        }
+        if make_unreadable(&p.join("d")) {
+            assert!(upload.stat_local_entry(0, "d/a.txt").await.is_err());
+            assert!(both.stat_local_entry(0, "d/a.txt").await.unwrap().is_none());
+        }
+        std::fs::set_permissions(p.join("d"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn stale_trash_events_are_recognized() {
+        use super::is_stale_trash_event;
+        let event = |event_type: &str, box_id: Option<&str>| super::RemoteEvent {
+            event_type: event_type.into(),
+            box_id: box_id.map(Into::into),
+            name: Some("f.txt".into()),
+            parent_id: Some("123".into()),
+        };
+        let both = root_cfg(&[], &[]);
+        let mut upload = both.clone();
+        upload.direction_raw = Some("upload".into());
+        let tracked = entry("f.txt"); // Box ID "b"
+
+        let old = event("ITEM_TRASH", Some("old"));
+        assert!(is_stale_trash_event(&upload, &old, Some(&tracked)));
+        assert!(!is_stale_trash_event(&both, &old, Some(&tracked)));
+        assert!(!is_stale_trash_event(&upload, &old, None));
+        for current in [
+            event("ITEM_TRASH", Some("b")),
+            event("ITEM_TRASH", None),
+            event("ITEM_UPLOAD", Some("old")),
+        ] {
+            assert!(
+                !is_stale_trash_event(&upload, &current, Some(&tracked)),
+                "{current:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_root_ignores_stale_trash_event() {
+        let root = tempfile::tempdir().unwrap();
+        let tokens = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("f.txt"), b"f").unwrap();
+        let pool = mem_pool().await;
+        state::upsert(&pool, &entry("f.txt")).await.unwrap(); // Box ID "b"
+        let engine = upload_engine(root.path(), tokens.path(), pool);
+        let trash = |box_id: &str| super::RemoteEvent {
+            event_type: "ITEM_TRASH".into(),
+            box_id: Some(box_id.into()),
+            name: Some("f.txt".into()),
+            parent_id: Some("123".into()),
+        };
+        // The tracked item was trashed: the upload is tried and fails offline.
+        assert!(engine.sync_remote_change(0, &trash("b")).await.is_err());
+        let out = engine.sync_remote_change(0, &trash("old")).await;
+        assert!(out.is_ok(), "a stale event must not upload: {out:?}");
+    }
+
+    #[tokio::test]
+    async fn upload_root_alert_does_not_offer_from_box() {
+        let root = tempfile::tempdir().unwrap();
+        let tokens = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("keep.txt"), b"x").unwrap();
+        let pool = mem_pool().await;
+        state::suspend(&pool, 0, "test").await.unwrap();
+        let engine = upload_engine(root.path(), tokens.path(), pool);
+        engine.sync_root(0).await.unwrap();
+        let text = std::fs::read_to_string(root.path().join(ALERT_FILENAME)).unwrap();
+        assert!(text.contains("boxyncd resume\n"), "{text}");
+        assert!(!text.contains("--from-box"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn upload_root_refuses_resume_from_box() {
+        let root = tempfile::tempdir().unwrap();
+        let tokens = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join(ALERT_FILENAME), b"alert").unwrap();
+        let pool = mem_pool().await;
+        state::upsert(&pool, &entry("f.txt")).await.unwrap();
+        state::suspend(&pool, 0, "test").await.unwrap();
+        let engine = upload_engine(root.path(), tokens.path(), pool.clone());
+        let report = engine.resume_root_from_box(0).await.unwrap();
+        assert!(matches!(report, super::ResumeReport::RefusedUploadOnly));
+        assert!(state::is_suspended(&pool, 0).await.unwrap());
+        assert_eq!(state::count_for_root(&pool, 0).await.unwrap(), 1);
+        assert_eq!(names_in(root.path()), [ALERT_FILENAME]);
     }
 
     #[tokio::test]
@@ -3500,12 +4038,12 @@ mod guard_tests {
         assert!(state::is_suspended(&pool, 0).await.unwrap());
         // A subsequent guard call with content present must STILL be suspended
         // (no auto-resume).
-        let g = evaluate_root_guard(5, true, true);
+        let g = evaluate_root_guard(5, true, true, Direction::Both);
         assert!(matches!(g, RootGuard::Suspend(_)));
         // Explicit clear (what resume does) lifts it.
         state::clear_suspension(&pool, 0).await.unwrap();
         assert!(!state::is_suspended(&pool, 0).await.unwrap());
-        let g2 = evaluate_root_guard(5, false, true);
+        let g2 = evaluate_root_guard(5, false, true, Direction::Both);
         assert!(matches!(g2, RootGuard::Ok));
     }
 
@@ -3663,7 +4201,11 @@ mod guard_tests {
             panic!("expected ready");
         };
 
-        let (mut local, unsynced) = engine
+        let super::LocalWalk {
+            entries: mut local,
+            unsynced,
+            ..
+        } = engine
             .walk_local_tree(p, &filter, &std::collections::HashMap::new(), true)
             .await
             .unwrap();
@@ -3717,7 +4259,11 @@ mod guard_tests {
         else {
             panic!("expected ready");
         };
-        let (mut local, unsynced) = engine
+        let super::LocalWalk {
+            entries: mut local,
+            unsynced,
+            ..
+        } = engine
             .walk_local_tree(p, &filter, &std::collections::HashMap::new(), true)
             .await
             .unwrap();

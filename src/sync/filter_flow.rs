@@ -396,9 +396,10 @@ impl SyncEngine {
         let db = state::get_all_for_root(&self.pool, root_index).await?;
         let db_by_path: std::collections::HashMap<&str, &SyncEntry> =
             db.iter().map(|e| (e.relative_path.as_str(), e)).collect();
-        let (local, _) = self
+        let local = self
             .walk_local_tree(&root.local_path, &local_filter, &db_by_path, false)
-            .await?;
+            .await?
+            .entries;
         let remote = match self
             .walk_remote_tree(&root.box_folder_id, "", &remote_filter)
             .await

@@ -14,6 +14,8 @@ pub enum RootGuard {
     Ok,
     /// Do not sync; suspend with this reason.
     Suspend(String),
+    /// Do not sync now and change nothing; the next pass checks again.
+    Wait(String),
 }
 
 /// Decide whether a root is safe to sync.
@@ -24,12 +26,26 @@ pub enum RootGuard {
 ///
 /// A root that was synced before (`db_count > 0`) but now has no content is
 /// presumed vanished/unmounted and is suspended. Never auto-resumes.
-pub fn evaluate_root_guard(db_count: u64, already_suspended: bool, has_content: bool) -> RootGuard {
+///
+/// An upload-only root without content that tracks nothing waits: either its
+/// share is not mounted or the DB was lost, and syncing would empty Box.
+pub fn evaluate_root_guard(
+    db_count: u64,
+    already_suspended: bool,
+    has_content: bool,
+    direction: Direction,
+) -> RootGuard {
     if already_suspended {
         return RootGuard::Suspend("root is suspended".to_string());
     }
     if db_count == 0 {
-        return RootGuard::Ok; // never synced: allow initial create + pull
+        return match direction {
+            Direction::Upload if !has_content => RootGuard::Wait(
+                "local folder of an upload-only root is empty or missing".to_string(),
+            ),
+            // Never synced: allow initial create + pull.
+            Direction::Both | Direction::Upload => RootGuard::Ok,
+        };
     }
     if !has_content {
         return RootGuard::Suspend(format!(
@@ -114,6 +130,57 @@ pub enum SyncAction {
     RemoveDbEntry { entry_id: i64 },
     /// Record the current state to DB without any transfer (already in sync).
     RecordSynced { relative_path: String },
+}
+
+/// Whether the root's direction forbids `action` because it writes into the
+/// local folder.
+pub fn refuses_local_write(direction: Direction, action: &SyncAction) -> bool {
+    // No catch-all arm: a new action must be decided here.
+    let writes_locally = match action {
+        SyncAction::Download { .. }
+        | SyncAction::DeleteLocal { .. }
+        | SyncAction::CreateLocalDir { .. }
+        | SyncAction::Conflict { .. } => true,
+        SyncAction::Upload { .. }
+        | SyncAction::UploadVersion { .. }
+        | SyncAction::DeleteRemote { .. }
+        | SyncAction::CreateRemoteDir { .. }
+        | SyncAction::RemoveDbEntry { .. }
+        | SyncAction::RecordSynced { .. } => false,
+    };
+    writes_locally && direction == Direction::Upload
+}
+
+/// Drop the actions that treat an unreadable local path as deleted: a Box
+/// delete, or the removal of a DB entry, of such a path, of anything below it
+/// and of the folders above it.
+pub fn keep_unreadable(
+    actions: Vec<SyncAction>,
+    unreadable: &HashSet<String>,
+    db_entries: &[SyncEntry],
+) -> Vec<SyncAction> {
+    if unreadable.is_empty() {
+        return actions;
+    }
+    let below = |path: &str, folder: &str| {
+        path.strip_prefix(folder)
+            .is_some_and(|rest| rest.starts_with('/'))
+    };
+    let affected = |path: &str| {
+        unreadable
+            .iter()
+            .any(|u| u == path || below(path, u) || below(u, path))
+    };
+    actions
+        .into_iter()
+        .filter(|action| match action {
+            SyncAction::DeleteRemote { relative_path, .. } => !affected(relative_path),
+            SyncAction::RemoveDbEntry { entry_id } => !db_entries
+                .iter()
+                .any(|e| e.id == *entry_id && affected(&e.relative_path)),
+            _ => true,
+        })
+        .collect()
 }
 
 /// Run the three-way reconciliation algorithm.
@@ -725,16 +792,19 @@ mod tests {
     #[test]
     fn guard_never_synced_is_ok() {
         assert!(matches!(
-            evaluate_root_guard(0, false, false),
+            evaluate_root_guard(0, false, false, Direction::Both),
             RootGuard::Ok
         ));
-        assert!(matches!(evaluate_root_guard(0, false, true), RootGuard::Ok));
+        assert!(matches!(
+            evaluate_root_guard(0, false, true, Direction::Both),
+            RootGuard::Ok
+        ));
     }
 
     #[test]
     fn guard_synced_with_content_is_ok() {
         assert!(matches!(
-            evaluate_root_guard(10, false, true),
+            evaluate_root_guard(10, false, true, Direction::Both),
             RootGuard::Ok
         ));
     }
@@ -742,7 +812,7 @@ mod tests {
     #[test]
     fn guard_synced_without_content_suspends() {
         assert!(matches!(
-            evaluate_root_guard(10, false, false),
+            evaluate_root_guard(10, false, false, Direction::Both),
             RootGuard::Suspend(_)
         ));
     }
@@ -751,9 +821,168 @@ mod tests {
     fn guard_already_suspended_stays_suspended() {
         // Even with content present, an already-suspended root does not self-heal.
         assert!(matches!(
-            evaluate_root_guard(10, true, true),
+            evaluate_root_guard(10, true, true, Direction::Both),
             RootGuard::Suspend(_)
         ));
+    }
+
+    #[test]
+    fn guard_upload_empty_never_synced_waits() {
+        assert!(matches!(
+            evaluate_root_guard(0, false, false, Direction::Upload),
+            RootGuard::Wait(_)
+        ));
+    }
+
+    #[test]
+    fn guard_upload_empty_synced_suspends() {
+        assert!(matches!(
+            evaluate_root_guard(5, false, false, Direction::Upload),
+            RootGuard::Suspend(_)
+        ));
+    }
+
+    #[test]
+    fn guard_upload_content_ok() {
+        assert_eq!(
+            evaluate_root_guard(0, false, true, Direction::Upload),
+            RootGuard::Ok
+        );
+    }
+
+    #[test]
+    fn guard_both_unchanged() {
+        assert_eq!(
+            evaluate_root_guard(0, false, false, Direction::Both),
+            RootGuard::Ok
+        );
+        assert!(matches!(
+            evaluate_root_guard(5, false, false, Direction::Both),
+            RootGuard::Suspend(_)
+        ));
+    }
+
+    #[test]
+    fn refuses_local_write_table() {
+        let path = || "a".to_string();
+        let id = || "f1".to_string();
+        let writes_locally = [
+            SyncAction::Download {
+                relative_path: path(),
+                box_id: id(),
+            },
+            SyncAction::DeleteLocal {
+                relative_path: path(),
+            },
+            SyncAction::CreateLocalDir {
+                relative_path: path(),
+            },
+            SyncAction::Conflict {
+                relative_path: path(),
+                box_id: id(),
+            },
+        ];
+        let others = [
+            SyncAction::Upload {
+                relative_path: path(),
+                parent_id: id(),
+            },
+            SyncAction::UploadVersion {
+                relative_path: path(),
+                file_id: id(),
+                etag: None,
+            },
+            delete_remote("a", &remote_file("a", "aaa", "f1")),
+            SyncAction::CreateRemoteDir {
+                relative_path: path(),
+                parent_id: id(),
+            },
+            SyncAction::RemoveDbEntry { entry_id: 1 },
+            SyncAction::RecordSynced {
+                relative_path: path(),
+            },
+        ];
+        for a in &writes_locally {
+            assert!(refuses_local_write(Direction::Upload, a), "{a:?}");
+            assert!(!refuses_local_write(Direction::Both, a), "{a:?}");
+        }
+        for a in &others {
+            assert!(!refuses_local_write(Direction::Upload, a), "{a:?}");
+            assert!(!refuses_local_write(Direction::Both, a), "{a:?}");
+        }
+    }
+
+    fn unreadable(paths: &[&str]) -> HashSet<String> {
+        paths.iter().map(|p| p.to_string()).collect()
+    }
+
+    /// The paths of the Box deletes left after `keep_unreadable`.
+    fn deletes_left(delete: &[&str], unreadable_paths: &[&str]) -> Vec<String> {
+        let actions = delete
+            .iter()
+            .map(|p| delete_remote(p, &remote_file(p, "aaa", "f1")))
+            .collect();
+        keep_unreadable(actions, &unreadable(unreadable_paths), &[])
+            .into_iter()
+            .map(|a| match a {
+                SyncAction::DeleteRemote { relative_path, .. } => relative_path,
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn keep_unreadable_same_path() {
+        assert!(deletes_left(&["d/a.txt"], &["d/a.txt"]).is_empty());
+    }
+
+    #[test]
+    fn keep_unreadable_below() {
+        assert!(deletes_left(&["d/sub/a.txt", "d/sub"], &["d"]).is_empty());
+    }
+
+    #[test]
+    fn keep_unreadable_folder_above() {
+        assert!(deletes_left(&["d/sub", "d"], &["d/sub/a.txt"]).is_empty());
+    }
+
+    #[test]
+    fn keep_unreadable_leaves_siblings() {
+        let siblings = ["d/b.txt", "d/a.txt.bak", "d/a", "e"];
+        assert_eq!(deletes_left(&siblings, &["d/a.txt"]), siblings);
+    }
+
+    #[test]
+    fn keep_unreadable_keeps_the_db_entry() {
+        let mut gone = db_entry("gone.txt", "aaa", "aaa", "f2");
+        gone.id = 2;
+        let db = [db_entry("a.txt", "aaa", "aaa", "f1"), gone];
+        let actions = vec![
+            SyncAction::RemoveDbEntry { entry_id: 1 },
+            SyncAction::RemoveDbEntry { entry_id: 2 },
+        ];
+        assert_eq!(
+            keep_unreadable(actions, &unreadable(&["a.txt"]), &db),
+            [SyncAction::RemoveDbEntry { entry_id: 2 }]
+        );
+    }
+
+    #[test]
+    fn keep_unreadable_leaves_other_actions() {
+        let actions = vec![
+            SyncAction::CreateRemoteDir {
+                relative_path: "d".into(),
+                parent_id: String::new(),
+            },
+            SyncAction::Upload {
+                relative_path: "d/b.txt".into(),
+                parent_id: String::new(),
+            },
+        ];
+        assert_eq!(
+            keep_unreadable(actions.clone(), &unreadable(&["d/a.txt"]), &[]),
+            actions
+        );
     }
 
     #[test]

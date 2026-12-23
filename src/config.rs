@@ -227,8 +227,6 @@ impl SyncRoot {
     }
 
     /// Whether the local folder is the master of this root.
-    // The engine reads this once upload-only roots are handled there.
-    #[allow(dead_code)]
     pub fn is_upload_only(&self) -> bool {
         self.direction() == Direction::Upload
     }
