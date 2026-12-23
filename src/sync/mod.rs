@@ -2273,7 +2273,8 @@ impl SyncEngine {
 
         let items = self.client.list_folder_items(&parent_box_id).await?;
         for item in &items {
-            if item.name == file_name {
+            // A web link can have the name of a file, but has no content.
+            if item.name == file_name && (item.is_file() || item.is_folder()) {
                 return Ok(Some(RemoteEntry {
                     relative_path: relative_path.to_string(),
                     is_dir: item.is_folder(),
@@ -6203,6 +6204,47 @@ mod guard_tests {
     fn box_folder(id: &str, name: &str) -> crate::box_api::types::BoxItem {
         serde_json::from_value(serde_json::json!({"type": "folder", "id": id, "name": name}))
             .unwrap()
+    }
+
+    /// A web link on Box has the name of a local file without a row. The link
+    /// is not a version of the file: the file is sent as a new one.
+    #[tokio::test]
+    async fn web_link_is_not_taken_for_the_local_file() {
+        for upload_only in [true, false] {
+            let f = MovedFixture::new(upload_only, "123").await;
+            let mut link = box_item("web_link", "keep.txt");
+            link.id = "l".into();
+            let row = state::get_by_path(&f.engine.pool, 0, "d/t.txt").await;
+            let mut row = row.unwrap().unwrap();
+            row.remote_sha1 = row.local_sha1.clone();
+            state::upsert(&f.engine.pool, &row).await.unwrap();
+            let mut t = box_item("file", "t.txt");
+            (t.id, t.sha1) = ("ft".into(), row.local_sha1);
+            let on_box = [("123", vec![box_folder("fd", "d"), link]), ("fd", vec![t])];
+            f.box_lists(on_box.to_vec());
+
+            f.local_change("keep.txt").await;
+            assert_eq!(f.writes(), ["upload keep.txt to 123"], "{upload_only}");
+
+            // Box refuses the name while the link has it.
+            let row = state::get_by_path(&f.engine.pool, 0, "keep.txt").await;
+            let row = row.unwrap().unwrap();
+            state::delete_entry(&f.engine.pool, row.id).await.unwrap();
+            *f.engine.client.test_writes.lock().unwrap() = None;
+            assert!(f.engine.sync_local_change(0, "keep.txt").await.is_err());
+            assert_eq!(f.tracked().await, ["d", "d/t.txt"], "{upload_only}");
+            assert_eq!(std::fs::read(f.root.path().join("keep.txt")).unwrap(), b"k");
+
+            // The full pass removes the link only where Box follows the disk.
+            *f.engine.client.test_writes.lock().unwrap() = Some(Vec::new());
+            f.full_pass(&on_box).await;
+            let sent: &[&str] = if upload_only {
+                &["delete web link l", "upload keep.txt to 123"]
+            } else {
+                &["upload keep.txt to 123"]
+            };
+            assert_eq!(f.writes(), sent, "{upload_only}");
+        }
     }
 
     /// The row of a replaced Box file was just written anew by
