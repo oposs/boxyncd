@@ -3707,7 +3707,7 @@ mod guard_tests {
     use super::missing_tracked_paths;
     use super::state::SyncEntry;
 
-    fn entry(path: &str) -> SyncEntry {
+    pub(crate) fn entry(path: &str) -> SyncEntry {
         SyncEntry {
             id: 0,
             sync_root_index: 0,
