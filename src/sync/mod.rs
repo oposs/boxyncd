@@ -19,12 +19,13 @@ use sqlx::SqlitePool;
 use tokio::sync::Semaphore;
 
 use crate::box_api::BoxClient;
+use crate::box_api::types::BoxItem;
 use crate::config::{Config, SyncRoot};
 use crate::util::{hash, path as sync_path};
 use filter::{PathFilter, Side, Verdict};
 
 pub use filter_flow::{FILTER_QUIET, FilterScheduler};
-use reconciler::{LocalEntry, RemoteEntry, SyncAction};
+use reconciler::{LocalEntry, RemoteEntry, RemoteKind, SkippedRemote, SyncAction};
 pub use remote_watcher::RemoteEvent;
 use state::SyncEntry;
 
@@ -152,8 +153,13 @@ impl SyncEngine {
                     return Ok(Vec::new());
                 };
 
-                let (remote_tree, remote_unsynced) = self
-                    .walk_remote_tree(&root.box_folder_id, "", &remote_filter)
+                let (remote_tree, remote_unsynced, skipped) = self
+                    .walk_remote_tree(
+                        &root.box_folder_id,
+                        "",
+                        &remote_filter,
+                        trashes_outside_rules(root),
+                    )
                     .await?;
                 let db_entries = state::get_all_for_root(&self.pool, root_index).await?;
                 let plan = self
@@ -163,6 +169,7 @@ impl SyncEngine {
                         &db_entries,
                         remote_tree,
                         &remote_unsynced,
+                        &skipped,
                     )
                     .await?;
                 Ok(plan.actions)
@@ -284,8 +291,13 @@ impl SyncEngine {
 
         // 1. Walk the remote tree
         tracing::debug!("walking remote tree");
-        let (remote_tree, remote_unsynced) = self
-            .walk_remote_tree(&root.box_folder_id, "", &remote_filter)
+        let (remote_tree, remote_unsynced, skipped) = self
+            .walk_remote_tree(
+                &root.box_folder_id,
+                "",
+                &remote_filter,
+                trashes_outside_rules(root),
+            )
             .await?;
         tracing::debug!(count = remote_tree.len(), "remote entries found");
 
@@ -302,6 +314,7 @@ impl SyncEngine {
                 &db_entries,
                 remote_tree,
                 &remote_unsynced,
+                &skipped,
             )
             .await?;
         let mut outcome = if actions.is_empty() {
@@ -334,7 +347,9 @@ impl SyncEngine {
     /// Walk the local tree of a root and work out what a pass has to do, from
     /// the listed Box tree and the DB baseline. An upload-only root whose
     /// local folder went away since the first check is an error, so nothing
-    /// is executed.
+    /// is executed. Such a root also trashes `skipped` Box items, before
+    /// anything else: one can hold the name of a file or folder this pass
+    /// creates.
     async fn plan_root(
         &self,
         root_index: i64,
@@ -342,6 +357,7 @@ impl SyncEngine {
         db_entries: &[SyncEntry],
         mut remote_tree: Vec<RemoteEntry>,
         remote_unsynced: &UnsyncedDirs,
+        skipped: &[SkippedRemote],
     ) -> Result<RootPlan> {
         let root = &self.config.sync[root_index as usize];
         let base_path = &root.local_path;
@@ -381,8 +397,19 @@ impl SyncEngine {
         );
         tracing::debug!(count = local_tree.len(), "local entries found");
 
-        let actions =
-            reconciler::reconcile(&local_tree, &remote_tree, db_entries, root.direction());
+        let mut actions = if root.is_upload_only() {
+            reconciler::trash_actions(skipped, trashes_outside_rules(root), |p| {
+                local_filter.is_control_file(p)
+            })
+        } else {
+            Vec::new()
+        };
+        actions.extend(reconciler::reconcile(
+            &local_tree,
+            &remote_tree,
+            db_entries,
+            root.direction(),
+        ));
         let actions = keep_unreadable_on_box(root, actions, &unreadable, db_entries);
         Ok(RootPlan {
             actions,
@@ -445,6 +472,11 @@ impl SyncEngine {
             if remote_ts == local_ts {
                 continue;
             }
+            // The row is about an older Box item; this pass recorded the
+            // current one, and writing the row back would undo that.
+            if upload_only && db.box_id.as_deref() != Some(remote.box_id.as_str()) {
+                continue;
+            }
 
             let path = &db.relative_path;
 
@@ -504,52 +536,55 @@ impl SyncEngine {
     ///
     /// Uses a bounded `JoinSet` (up to 4 concurrent API calls) so that large
     /// hierarchies are listed in parallel instead of sequentially.
+    ///
+    /// Also returns the skipped items: the web links inside the rules and,
+    /// with `collect_skipped`, everything outside the rules. Only then are
+    /// folders outside the rules entered.
     async fn walk_remote_tree(
         &self,
         folder_id: &str,
         prefix: &str,
         filter: &PathFilter,
-    ) -> Result<(Vec<RemoteEntry>, UnsyncedDirs)> {
+        collect_skipped: bool,
+    ) -> Result<(Vec<RemoteEntry>, UnsyncedDirs, Vec<SkippedRemote>)> {
         let api_sem = Arc::new(Semaphore::new(4));
         let client = Arc::clone(&self.client);
         let filter = Arc::new(filter.clone());
         let mut entries = Vec::new();
         let mut unsynced = UnsyncedDirs::new();
+        let mut skipped = Vec::new();
         let mut join_set = tokio::task::JoinSet::new();
 
-        // Seed with the root folder
-        {
-            let sem = Arc::clone(&api_sem);
-            let cl = Arc::clone(&client);
-            let flt = Arc::clone(&filter);
-            let fid = folder_id.to_string();
-            let pfx = prefix.to_string();
-            join_set.spawn(async move {
-                let _permit = sem.acquire().await.map_err(|e| anyhow::anyhow!("{e}"))?;
-                list_remote_folder(&cl, &fid, &pfx, &flt).await
-            });
-        }
+        // Start with the root folder
+        let mut to_list = vec![RemoteFolder {
+            box_id: folder_id.to_string(),
+            path: prefix.to_string(),
+            outside_rules: false,
+        }];
 
-        while let Some(result) = join_set.join_next().await {
-            let listing = result.context("remote tree walk task panicked")??;
-            entries.extend(listing.entries);
-            if listing.holds_unsynced {
-                unsynced.insert(listing.prefix);
-            }
-            let subfolders = listing.subfolders;
-
-            for (sub_id, sub_prefix) in subfolders {
+        loop {
+            for folder in to_list {
                 let sem = Arc::clone(&api_sem);
                 let cl = Arc::clone(&client);
                 let flt = Arc::clone(&filter);
                 join_set.spawn(async move {
                     let _permit = sem.acquire().await.map_err(|e| anyhow::anyhow!("{e}"))?;
-                    list_remote_folder(&cl, &sub_id, &sub_prefix, &flt).await
+                    list_remote_folder(&cl, folder, &flt, collect_skipped).await
                 });
             }
+            let Some(result) = join_set.join_next().await else {
+                break;
+            };
+            let listing = result.context("remote tree walk task panicked")??;
+            entries.extend(listing.entries);
+            skipped.extend(listing.skipped);
+            if listing.holds_unsynced {
+                unsynced.insert(listing.prefix);
+            }
+            to_list = listing.subfolders;
         }
 
-        Ok((entries, unsynced))
+        Ok((entries, unsynced, skipped))
     }
 
     /// Recursively walk the local directory tree, building a flat list of LocalEntry.
@@ -915,7 +950,9 @@ impl SyncEngine {
                 is_dir,
             } => {
                 if *is_dir {
-                    return self.delete_remote_dir(root_index, box_id).await;
+                    return self
+                        .delete_remote_dir(root_index, box_id, relative_path)
+                        .await;
                 }
                 tracing::info!(path = %relative_path, box_id = %box_id, "deleting on Box");
                 self.client.delete_file(box_id, etag.as_deref()).await?;
@@ -935,6 +972,26 @@ impl SyncEngine {
                     state::delete_entry(&self.pool, entry_id).await?;
                 }
                 outcome.modified_remote = true;
+            }
+
+            SyncAction::TrashRemote {
+                relative_path,
+                box_id,
+                kind,
+            } => {
+                tracing::info!(
+                    root = %root.local_path.display(),
+                    path = %relative_path,
+                    kind = ?kind,
+                    "moving to the Box trash: outside the rules or a web link"
+                );
+                match kind {
+                    RemoteKind::File => self.client.delete_file(box_id, None).await?,
+                    RemoteKind::Folder => self.client.delete_folder_recursive(box_id).await?,
+                    RemoteKind::WebLink => self.client.delete_web_link(box_id).await?,
+                }
+                outcome.modified_remote = true;
+                self.forget_at_and_below(root_index, relative_path).await?;
             }
 
             SyncAction::CreateLocalDir { relative_path } => {
@@ -1486,6 +1543,18 @@ impl SyncEngine {
         }
     }
 
+    /// Whether an event may run `action`. A Box call lies between the
+    /// vanished-root gate and the look at the local path, so an upload-only
+    /// root may have been unmounted in between: a Box delete needs the gate
+    /// to pass once more.
+    async fn event_action_allowed(&self, root_index: i64, action: &SyncAction) -> Result<bool> {
+        let upload_only = self.config.sync[root_index as usize].is_upload_only();
+        if upload_only && matches!(action, SyncAction::DeleteRemote { .. }) {
+            return self.targeted_guard(root_index).await;
+        }
+        Ok(true)
+    }
+
     /// Sync one local path that passed the filter and the vanished-root gate.
     async fn sync_local_entry_guarded(
         &self,
@@ -1531,6 +1600,9 @@ impl SyncEngine {
         };
 
         tracing::debug!(path = %relative_path, action = ?action, "targeted action");
+        if !self.event_action_allowed(root_index, &action).await? {
+            return Ok(SyncOutcome::default());
+        }
 
         // 5. Execute
         self.execute_single_action(
@@ -1634,6 +1706,9 @@ impl SyncEngine {
         };
 
         tracing::debug!(path = %relative_path, action = ?action, "targeted action");
+        if !self.event_action_allowed(root_index, &action).await? {
+            return Ok(SyncOutcome::default());
+        }
 
         // 6. Execute
         self.execute_single_action(
@@ -1989,8 +2064,20 @@ impl SyncEngine {
         }
     }
 
-    /// Delete a Box folder that was deleted locally, without ever deleting
-    /// anything boxyncd does not track.
+    /// Remove the DB entries of `relative_path` and of everything below it.
+    /// Entries of files in the local trash stay: they time its cleanup.
+    async fn forget_at_and_below(&self, root_index: i64, relative_path: &str) -> Result<()> {
+        let at = state::get_by_path(&self.pool, root_index, relative_path)
+            .await?
+            .filter(|e| e.trashed_at.is_none());
+        let below = state::get_below(&self.pool, root_index, relative_path).await?;
+        let ids: Vec<i64> = at.iter().chain(&below).map(|e| e.id).collect();
+        state::delete_entries_by_id(&self.pool, &ids).await?;
+        Ok(())
+    }
+
+    /// Delete the Box folder `path` that was deleted locally, without ever
+    /// deleting anything boxyncd does not track.
     ///
     /// Walks the tracked entries below the folder, deepest first, and deletes
     /// each on its own: a file with its last synced etag, a folder only when
@@ -2002,6 +2089,7 @@ impl SyncEngine {
         &self,
         root_index: i64,
         box_id: &str,
+        path: &str,
     ) -> Result<SyncOutcome> {
         let mut outcome = SyncOutcome::default();
         let mut failed: Vec<String> = Vec::new();
@@ -2024,7 +2112,6 @@ impl SyncEngine {
             .as_ref()
             .is_some_and(|f| failed_below(&failed, &f.relative_path));
 
-        let path = folder.as_ref().map_or(box_id, |f| f.relative_path.as_str());
         tracing::info!(path = %path, box_id = %box_id, "deleting folder on Box");
         match self.client.delete_folder(box_id).await {
             Ok(()) => outcome.modified_remote = true,
@@ -2463,6 +2550,7 @@ fn action_path(action: &SyncAction) -> Option<&str> {
         | SyncAction::CreateRemoteDir { relative_path, .. }
         | SyncAction::Conflict { relative_path, .. }
         | SyncAction::DeleteRemote { relative_path, .. }
+        | SyncAction::TrashRemote { relative_path, .. }
         | SyncAction::RecordSynced { relative_path } => Some(relative_path),
         SyncAction::RemoveDbEntry { .. } => None,
     }
@@ -2685,85 +2773,153 @@ struct RootPlan {
     remote_tree: Vec<RemoteEntry>,
 }
 
+/// Whether boxyncd moves Box items outside the rules to the Box trash. Only
+/// with a filter file: its report shows them before the rules are confirmed.
+fn trashes_outside_rules(root: &SyncRoot) -> bool {
+    root.is_upload_only() && root.filter_file.is_some()
+}
+
+/// A Box folder the tree walk lists.
+struct RemoteFolder {
+    box_id: String,
+    /// Relative path, "" for the root.
+    path: String,
+    /// The rules skip this folder or one above it: nothing in it syncs.
+    outside_rules: bool,
+}
+
 /// One listed remote folder.
 struct RemoteListing {
     prefix: String,
     entries: Vec<RemoteEntry>,
-    /// Subfolders to recurse into: (Box ID, relative path).
-    subfolders: Vec<(String, String)>,
-    /// Whether the folder holds an item boxyncd does not sync.
+    /// Items that do not sync and may go to the Box trash.
+    skipped: Vec<SkippedRemote>,
+    subfolders: Vec<RemoteFolder>,
+    /// Whether the folder syncs and holds an item boxyncd does not sync.
     holds_unsynced: bool,
 }
 
 /// List a single remote folder, returning its entries and subfolders to recurse into.
 async fn list_remote_folder(
     client: &BoxClient,
-    folder_id: &str,
-    prefix: &str,
+    folder: RemoteFolder,
     filter: &PathFilter,
+    collect_skipped: bool,
 ) -> Result<RemoteListing> {
-    let items = client.list_folder_items(folder_id).await?;
+    let items = client.list_folder_items(&folder.box_id).await?;
 
-    let prefix_display = if prefix.is_empty() { "/" } else { prefix };
+    let prefix_display = if folder.path.is_empty() {
+        "/"
+    } else {
+        &folder.path
+    };
     tracing::debug!(folder = %prefix_display, items = items.len(), "listed remote folder");
 
-    let mut entries = Vec::new();
-    let mut subfolders = Vec::new();
-    let mut holds_unsynced = false;
+    Ok(sort_folder_items(&items, folder, filter, collect_skipped))
+}
 
-    for item in &items {
-        let relative_path = if prefix.is_empty() {
+/// The kind of a Box item; None for a type boxyncd does not know, which it
+/// neither syncs nor trashes.
+fn remote_kind(item: &BoxItem) -> Option<RemoteKind> {
+    if item.is_file() {
+        Some(RemoteKind::File)
+    } else if item.is_folder() {
+        Some(RemoteKind::Folder)
+    } else if item.is_web_link() {
+        Some(RemoteKind::WebLink)
+    } else {
+        None
+    }
+}
+
+/// Sort the items of a Box folder into those that sync and those that do not.
+fn sort_folder_items(
+    items: &[BoxItem],
+    folder: RemoteFolder,
+    filter: &PathFilter,
+    collect_skipped: bool,
+) -> RemoteListing {
+    let mut listing = RemoteListing {
+        prefix: folder.path,
+        entries: Vec::new(),
+        skipped: Vec::new(),
+        subfolders: Vec::new(),
+        holds_unsynced: false,
+    };
+
+    for item in items {
+        let relative_path = if listing.prefix.is_empty() {
             item.name.clone()
         } else {
-            format!("{prefix}/{}", item.name)
+            format!("{}/{}", listing.prefix, item.name)
         };
+        let kind = remote_kind(item);
 
         // Check include/exclude rules
-        if !filter.allows(&relative_path, item.is_folder()) {
+        let outside_rules =
+            folder.outside_rules || !filter.allows(&relative_path, item.is_folder());
+        if outside_rules {
             tracing::debug!(path = %relative_path, "filtered out (remote)");
-            holds_unsynced = true;
-            continue;
         }
 
-        if item.is_folder() {
-            entries.push(RemoteEntry {
-                relative_path: relative_path.clone(),
-                is_dir: true,
-                box_id: item.id.clone(),
-                parent_id: folder_id.to_string(),
-                sha1: None,
-                etag: item.etag.clone(),
-                size: 0,
-                modified_at: item.modified_at.clone(),
-            });
-
-            subfolders.push((item.id.clone(), relative_path));
-        } else if item.is_file() {
-            entries.push(RemoteEntry {
-                relative_path,
-                is_dir: false,
-                box_id: item.id.clone(),
-                parent_id: folder_id.to_string(),
-                sha1: item.sha1.clone(),
-                etag: item.etag.clone(),
-                size: item.size.unwrap_or(0),
-                modified_at: item
-                    .content_modified_at
-                    .clone()
-                    .or(item.modified_at.clone()),
-            });
-        } else {
-            // Web links and other types are not synced.
-            holds_unsynced = true;
+        match kind {
+            Some(RemoteKind::Folder) if !outside_rules => {
+                listing.entries.push(RemoteEntry {
+                    relative_path: relative_path.clone(),
+                    is_dir: true,
+                    box_id: item.id.clone(),
+                    parent_id: folder.box_id.clone(),
+                    sha1: None,
+                    etag: item.etag.clone(),
+                    size: 0,
+                    modified_at: item.modified_at.clone(),
+                });
+                listing.subfolders.push(RemoteFolder {
+                    box_id: item.id.clone(),
+                    path: relative_path,
+                    outside_rules: false,
+                });
+            }
+            Some(RemoteKind::File) if !outside_rules => {
+                listing.entries.push(RemoteEntry {
+                    relative_path,
+                    is_dir: false,
+                    box_id: item.id.clone(),
+                    parent_id: folder.box_id.clone(),
+                    sha1: item.sha1.clone(),
+                    etag: item.etag.clone(),
+                    size: item.size.unwrap_or(0),
+                    modified_at: item
+                        .content_modified_at
+                        .clone()
+                        .or(item.modified_at.clone()),
+                });
+            }
+            // Left out by the rules, a web link, or of an unknown type.
+            _ => {
+                listing.holds_unsynced |= !folder.outside_rules;
+                let Some(kind) = kind.filter(|_| collect_skipped || !outside_rules) else {
+                    continue;
+                };
+                if kind == RemoteKind::Folder {
+                    listing.subfolders.push(RemoteFolder {
+                        box_id: item.id.clone(),
+                        path: relative_path.clone(),
+                        outside_rules: true,
+                    });
+                }
+                listing.skipped.push(SkippedRemote {
+                    relative_path,
+                    box_id: item.id.clone(),
+                    kind,
+                    size: item.size.unwrap_or(0),
+                    outside_rules,
+                });
+            }
         }
     }
 
-    Ok(RemoteListing {
-        prefix: prefix.to_string(),
-        entries,
-        subfolders,
-        holds_unsynced,
-    })
+    listing
 }
 
 #[cfg(test)]
@@ -3581,7 +3737,7 @@ mod guard_tests {
             .collect();
         let none = super::UnsyncedDirs::new();
         let plan = engine
-            .plan_root(0, &default_filter(), &db, remote, &none)
+            .plan_root(0, &default_filter(), &db, remote, &none, &[])
             .await?;
         Ok(plan
             .actions
@@ -3591,6 +3747,255 @@ mod guard_tests {
                 _ => None,
             })
             .collect())
+    }
+
+    fn box_item(item_type: &str, name: &str) -> crate::box_api::types::BoxItem {
+        serde_json::from_value(serde_json::json!({
+            "type": item_type, "id": format!("id-{name}"), "name": name, "size": 7,
+        }))
+        .unwrap()
+    }
+
+    /// One listed Box folder: synced paths, skipped paths with kind and
+    /// `outside_rules`, subfolders to enter with `outside_rules`, and
+    /// whether it holds unsynced items.
+    type Sorted = (
+        Vec<String>,
+        Vec<(String, super::RemoteKind, bool)>,
+        Vec<(String, bool)>,
+        bool,
+    );
+
+    fn sorted_items(
+        path: &str,
+        outside_rules: bool,
+        exclude: &[&str],
+        collect_skipped: bool,
+        items: &[crate::box_api::types::BoxItem],
+    ) -> Sorted {
+        let folder = super::RemoteFolder {
+            box_id: "9".into(),
+            path: path.into(),
+            outside_rules,
+        };
+        let filter = super::PathFilter::new(&root_cfg(&[], exclude), super::Side::Remote);
+        let l = super::sort_folder_items(items, folder, &filter, collect_skipped);
+        (
+            l.entries.into_iter().map(|e| e.relative_path).collect(),
+            l.skipped
+                .into_iter()
+                .map(|s| (s.relative_path, s.kind, s.outside_rules))
+                .collect(),
+            l.subfolders
+                .into_iter()
+                .map(|f| (f.path, f.outside_rules))
+                .collect(),
+            l.holds_unsynced,
+        )
+    }
+
+    #[test]
+    fn box_items_outside_the_rules_are_collected_on_request() {
+        use super::RemoteKind::{File, Folder, WebLink};
+        let items = [
+            box_item("folder", "in"),
+            box_item("file", "in.txt"),
+            box_item("web_link", "link"),
+            box_item("folder", "old"),
+            box_item("file", "x.lnk"),
+            box_item("web_link", "y.lnk"),
+            box_item("hologram", "h"),
+            box_item("hologram", "h.lnk"),
+        ];
+        let exclude = ["old", "*.lnk"];
+        let entries = vec!["in".to_string(), "in.txt".to_string()];
+        assert_eq!(
+            sorted_items("", false, &exclude, false, &items),
+            (
+                entries.clone(),
+                vec![("link".into(), WebLink, false)],
+                vec![("in".into(), false)],
+                true
+            )
+        );
+        assert_eq!(
+            sorted_items("", false, &exclude, true, &items),
+            (
+                entries,
+                vec![
+                    ("link".into(), WebLink, false),
+                    ("old".into(), Folder, true),
+                    ("x.lnk".into(), File, true),
+                    ("y.lnk".into(), WebLink, true),
+                ],
+                vec![("in".into(), false), ("old".into(), true)],
+                true
+            )
+        );
+    }
+
+    #[test]
+    fn content_of_a_skipped_box_folder_never_syncs() {
+        use super::RemoteKind::{File, Folder, WebLink};
+        // The rules would select every one of these paths.
+        let items = [
+            box_item("folder", "d"),
+            box_item("file", "f"),
+            box_item("web_link", "l"),
+            box_item("hologram", "h"),
+        ];
+        assert_eq!(
+            sorted_items("old", true, &[], true, &items),
+            (
+                vec![],
+                vec![
+                    ("old/d".into(), Folder, true),
+                    ("old/f".into(), File, true),
+                    ("old/l".into(), WebLink, true),
+                ],
+                vec![("old/d".into(), true)],
+                false
+            )
+        );
+    }
+
+    fn skipped_item(path: &str, outside_rules: bool) -> super::SkippedRemote {
+        super::SkippedRemote {
+            relative_path: path.into(),
+            box_id: "s".into(),
+            kind: super::RemoteKind::WebLink,
+            size: 0,
+            outside_rules,
+        }
+    }
+
+    /// The paths of the `TrashRemote` actions a pass over root 0 plans, after
+    /// checking that they come before all others.
+    async fn planned_trash(engine: &SyncEngine) -> Vec<String> {
+        let remote = vec![remote_entry("gone.txt", "b", "2025-01-01T00:00:00Z")];
+        let skipped = [skipped_item("in", false), skipped_item("out", true)];
+        let actions = engine
+            .plan_root(
+                0,
+                &default_filter(),
+                &[entry("gone.txt")],
+                remote,
+                &super::UnsyncedDirs::new(),
+                &skipped,
+            )
+            .await
+            .unwrap()
+            .actions;
+        let trash: Vec<String> = actions
+            .iter()
+            .map_while(|a| match a {
+                super::SyncAction::TrashRemote { relative_path, .. } => Some(relative_path.clone()),
+                _ => None,
+            })
+            .collect();
+        let rest = &actions[trash.len()..];
+        // The new local file and the Box delete.
+        assert_eq!(rest.len(), 2, "{actions:?}");
+        assert!(
+            !rest
+                .iter()
+                .any(|a| matches!(a, super::SyncAction::TrashRemote { .. })),
+            "{actions:?}"
+        );
+        trash
+    }
+
+    #[tokio::test]
+    async fn trash_actions_come_first_and_only_in_upload_roots() {
+        let root = tempfile::tempdir().unwrap();
+        let tokens = tempfile::tempdir().unwrap();
+        let p = root.path();
+        std::fs::write(p.join("new.txt"), b"n").unwrap();
+        let both = targeted_engine(p, tokens.path(), &[], &[], mem_pool().await);
+        assert!(planned_trash(&both).await.is_empty());
+
+        // Without a filter file only the web link inside the rules goes.
+        let mut upload = upload_engine(p, tokens.path(), mem_pool().await);
+        assert_eq!(planned_trash(&upload).await, ["in"]);
+        upload.config.sync[0].filter_file = Some("filter.txt".into());
+        assert_eq!(planned_trash(&upload).await, ["in", "out"]);
+    }
+
+    #[tokio::test]
+    async fn trashed_box_item_is_forgotten_with_everything_below() {
+        let tokens = tempfile::tempdir().unwrap();
+        let pool = mem_pool().await;
+        for path in ["old", "old/a", "old/b/c", "old-too", "x"] {
+            state::upsert(&pool, &entry(path)).await.unwrap();
+        }
+        let engine = offline_engine(pool.clone(), tokens.path());
+        engine.forget_at_and_below(0, "old").await.unwrap();
+        let mut left: Vec<String> = state::get_all_for_root(&pool, 0)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.relative_path)
+            .collect();
+        left.sort();
+        assert_eq!(left, ["old-too", "x"]);
+    }
+
+    /// The share was unmounted after the first check of an event.
+    #[tokio::test]
+    async fn upload_root_event_delete_checks_the_folder_again() {
+        let root = tempfile::tempdir().unwrap();
+        let tokens = tempfile::tempdir().unwrap();
+        let p = root.path();
+        let pool = mem_pool().await;
+        state::upsert(&pool, &entry("a.txt")).await.unwrap();
+        let upload = upload_engine(p, tokens.path(), pool.clone());
+        let both_pool = mem_pool().await;
+        state::upsert(&both_pool, &entry("a.txt")).await.unwrap();
+        let both = targeted_engine(p, tokens.path(), &[], &[], both_pool.clone());
+        let delete = super::SyncAction::DeleteRemote {
+            relative_path: "a.txt".into(),
+            box_id: "b".into(),
+            etag: None,
+            is_dir: false,
+        };
+        let record = super::SyncAction::RecordSynced {
+            relative_path: "a.txt".into(),
+        };
+
+        std::fs::write(p.join("b.txt"), b"b").unwrap();
+        assert!(upload.event_action_allowed(0, &delete).await.unwrap());
+
+        std::fs::remove_file(p.join("b.txt")).unwrap();
+        assert!(upload.event_action_allowed(0, &record).await.unwrap());
+        assert!(both.event_action_allowed(0, &delete).await.unwrap());
+        assert!(!state::is_suspended(&both_pool, 0).await.unwrap());
+        assert!(!upload.event_action_allowed(0, &delete).await.unwrap());
+        assert!(state::is_suspended(&pool, 0).await.unwrap());
+    }
+
+    /// The row of a replaced Box file was just written anew by
+    /// `RecordSynced`; the old one must not come back.
+    #[tokio::test]
+    async fn upload_root_fixup_leaves_rows_of_another_box_item() {
+        let root = tempfile::tempdir().unwrap();
+        let tokens = tempfile::tempdir().unwrap();
+        let engine = upload_engine(root.path(), tokens.path(), mem_pool().await);
+        let local = [super::LocalEntry {
+            relative_path: "a.txt".into(),
+            is_dir: false,
+            sha1: Some("x".into()),
+            size: 1,
+            modified_at: "2020-01-01T00:00:00Z".into(),
+        }];
+        let db = [entry("a.txt")]; // Box ID "b"
+        let fixup = async |box_id: &str| {
+            let remote = [remote_entry("a.txt", box_id, "2025-01-01T00:00:00Z")];
+            engine
+                .fixup_timestamps(0, root.path(), &db, &remote, &local)
+                .await
+        };
+        assert!(fixup("b").await.is_err(), "the local time must go to Box");
+        assert!(fixup("new").await.is_ok());
     }
 
     /// The share was unmounted while Box was listed: the first check passed,

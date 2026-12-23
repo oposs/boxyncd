@@ -130,6 +130,65 @@ pub enum SyncAction {
     RemoveDbEntry { entry_id: i64 },
     /// Record the current state to DB without any transfer (already in sync).
     RecordSynced { relative_path: String },
+    /// Move an item that never syncs to the Box trash (upload-only roots),
+    /// a folder together with its content.
+    TrashRemote {
+        relative_path: String,
+        box_id: String,
+        kind: RemoteKind,
+    },
+}
+
+/// What an item on Box is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteKind {
+    File,
+    Folder,
+    WebLink,
+}
+
+/// A Box item the tree walk found but that is not synced.
+#[derive(Debug, Clone)]
+pub struct SkippedRemote {
+    pub relative_path: String,
+    pub box_id: String,
+    pub kind: RemoteKind,
+    #[allow(dead_code)] // the filter report of upload-only roots will sum it up
+    pub size: u64,
+    /// Left out by the rules, or inside a folder that is; false for a web
+    /// link the rules select.
+    pub outside_rules: bool,
+}
+
+/// The actions that move skipped Box items of an upload-only root to the Box
+/// trash, in path order. An item inside a skipped folder goes with the
+/// folder. Without `trash_outside_rules` only web links inside the rules go.
+/// boxyncd's own files (`is_control`, alert files) stay.
+pub fn trash_actions(
+    skipped: &[SkippedRemote],
+    trash_outside_rules: bool,
+    is_control: impl Fn(&str) -> bool,
+) -> Vec<SyncAction> {
+    let mut items: Vec<&SkippedRemote> = skipped
+        .iter()
+        .filter(|s| trash_outside_rules || !s.outside_rules)
+        .filter(|s| !is_alert_path(&s.relative_path) && !is_control(&s.relative_path))
+        .collect();
+    items.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+    let folders: HashSet<&str> = items
+        .iter()
+        .filter(|s| s.kind == RemoteKind::Folder)
+        .map(|s| s.relative_path.as_str())
+        .collect();
+    items
+        .iter()
+        .filter(|s| !in_folder_of(&s.relative_path, &folders))
+        .map(|s| SyncAction::TrashRemote {
+            relative_path: s.relative_path.clone(),
+            box_id: s.box_id.clone(),
+            kind: s.kind,
+        })
+        .collect()
 }
 
 /// Whether the root's direction forbids `action` because it writes into the
@@ -144,6 +203,7 @@ pub fn refuses_local_write(direction: Direction, action: &SyncAction) -> bool {
         SyncAction::Upload { .. }
         | SyncAction::UploadVersion { .. }
         | SyncAction::DeleteRemote { .. }
+        | SyncAction::TrashRemote { .. }
         | SyncAction::CreateRemoteDir { .. }
         | SyncAction::RemoveDbEntry { .. }
         | SyncAction::RecordSynced { .. } => false,
@@ -152,7 +212,7 @@ pub fn refuses_local_write(direction: Direction, action: &SyncAction) -> bool {
 }
 
 /// Drop the actions that treat an unreadable local path as deleted: a Box
-/// delete, or the removal of a DB entry, of such a path, of anything below it
+/// delete or trash, or the removal of a DB entry, of such a path, of anything below it
 /// and of the folders above it.
 pub fn keep_unreadable(
     actions: Vec<SyncAction>,
@@ -174,7 +234,8 @@ pub fn keep_unreadable(
     actions
         .into_iter()
         .filter(|action| match action {
-            SyncAction::DeleteRemote { relative_path, .. } => !affected(relative_path),
+            SyncAction::DeleteRemote { relative_path, .. }
+            | SyncAction::TrashRemote { relative_path, .. } => !affected(relative_path),
             SyncAction::RemoveDbEntry { entry_id } => !db_entries
                 .iter()
                 .any(|e| e.id == *entry_id && affected(&e.relative_path)),
@@ -498,14 +559,20 @@ fn reconcile_entry_upload(
         // next pass sends the local one.
         (Some(l), Some(r)) if l.is_dir != r.is_dir => Some(delete_remote(path, r)),
         (Some(l), Some(r)) => {
+            // A row of another Box item, or of the other type, is stale:
+            // later deletes and uploads would address the wrong item.
+            let entry_type = if l.is_dir { "folder" } else { "file" };
+            let row = db.filter(|d| {
+                d.entry_type == entry_type && d.box_id.as_deref() == Some(r.box_id.as_str())
+            });
             if l.is_dir {
-                return db.is_none().then(record);
+                return row.is_none().then(record);
             }
             // Equal content is only recorded, once; uploading it would repeat
             // on every pass.
             if l.sha1 == r.sha1 {
                 let recorded =
-                    db.is_some_and(|d| l.sha1 == d.local_sha1 && r.sha1 == d.remote_sha1);
+                    row.is_some_and(|d| l.sha1 == d.local_sha1 && r.sha1 == d.remote_sha1);
                 return (!recorded).then(record);
             }
             // Differing content is sent whatever the DB says: a two-way
@@ -901,6 +968,7 @@ mod tests {
             SyncAction::RecordSynced {
                 relative_path: path(),
             },
+            trash_remote("a", RemoteKind::Folder),
         ];
         for a in &writes_locally {
             assert!(refuses_local_write(Direction::Upload, a), "{a:?}");
@@ -1340,6 +1408,42 @@ mod tests {
         assert_eq!(upload_entry(local(), remote(), None), record_synced());
     }
 
+    /// What the engine writes to the DB for `RecordSynced`.
+    fn recorded(local: &LocalEntry, remote: &RemoteEntry) -> SyncEntry {
+        SyncEntry {
+            entry_type: if local.is_dir { "folder" } else { "file" }.to_string(),
+            local_sha1: local.sha1.clone(),
+            remote_sha1: remote.sha1.clone(),
+            ..db_entry("a", "", "", &remote.box_id)
+        }
+    }
+
+    #[test]
+    fn upload_folder_with_stale_row_is_recorded_once() {
+        let (local, remote) = (local_dir("a"), remote_dir("a", "d2"));
+        for stale in [db_dir("a", "d1"), db_entry("a", "aaa", "aaa", "d2")] {
+            let got = upload_entry(Some(local.clone()), Some(remote.clone()), Some(stale));
+            assert_eq!(got, record_synced());
+        }
+        let row = recorded(&local, &remote);
+        assert_eq!(upload_entry(Some(local), Some(remote), Some(row)), None);
+    }
+
+    #[test]
+    fn upload_equal_file_with_stale_row_is_recorded_once() {
+        let (local, remote) = (local_file("a", "aaa"), remote_file("a", "aaa", "f2"));
+        let folder_row = SyncEntry {
+            entry_type: "folder".to_string(),
+            ..db_entry("a", "aaa", "aaa", "f2")
+        };
+        for stale in [db_entry("a", "aaa", "aaa", "f1"), folder_row] {
+            let got = upload_entry(Some(local.clone()), Some(remote.clone()), Some(stale));
+            assert_eq!(got, record_synced());
+        }
+        let row = recorded(&local, &remote);
+        assert_eq!(upload_entry(Some(local), Some(remote), Some(row)), None);
+    }
+
     #[test]
     fn upload_new_both_same_records() {
         let got = upload_entry(
@@ -1490,6 +1594,112 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn skipped(path: &str, kind: RemoteKind, outside_rules: bool) -> SkippedRemote {
+        SkippedRemote {
+            relative_path: path.into(),
+            box_id: format!("id-{path}"),
+            kind,
+            size: 1,
+            outside_rules,
+        }
+    }
+
+    fn trash_remote(path: &str, kind: RemoteKind) -> SyncAction {
+        SyncAction::TrashRemote {
+            relative_path: path.into(),
+            box_id: format!("id-{path}"),
+            kind,
+        }
+    }
+
+    #[test]
+    fn trash_actions_topmost_only() {
+        // In any order: the Box walk lists folders concurrently.
+        let list = [
+            skipped("x.lnk", RemoteKind::File, true),
+            skipped("old/sub/b.exe", RemoteKind::File, true),
+            skipped("old/sub", RemoteKind::Folder, true),
+            skipped("old/a.exe", RemoteKind::File, true),
+            skipped("old", RemoteKind::Folder, true),
+            skipped("old-too", RemoteKind::File, true),
+        ];
+        assert_eq!(
+            trash_actions(&list, true, |_| false),
+            [
+                trash_remote("old", RemoteKind::Folder),
+                trash_remote("old-too", RemoteKind::File),
+                trash_remote("x.lnk", RemoteKind::File),
+            ]
+        );
+    }
+
+    #[test]
+    fn trash_actions_skip_alert_and_control() {
+        let list = [
+            skipped(ALERT_FILENAME, RemoteKind::File, true),
+            skipped("filter.txt", RemoteKind::File, true),
+        ];
+        assert_eq!(trash_actions(&list, true, |p| p == "filter.txt"), []);
+    }
+
+    #[test]
+    fn trash_actions_include_web_links() {
+        let list = [skipped("d/link", RemoteKind::WebLink, false)];
+        for outside in [true, false] {
+            assert_eq!(
+                trash_actions(&list, outside, |_| false),
+                [trash_remote("d/link", RemoteKind::WebLink)]
+            );
+        }
+    }
+
+    #[test]
+    fn trash_actions_no_filter_file_leaves_outside() {
+        let list = [
+            skipped("f", RemoteKind::File, true),
+            skipped("d", RemoteKind::Folder, true),
+            skipped("d/l", RemoteKind::WebLink, true),
+            skipped("l", RemoteKind::WebLink, true),
+            skipped("in", RemoteKind::WebLink, false),
+        ];
+        assert_eq!(
+            trash_actions(&list, false, |_| false),
+            [trash_remote("in", RemoteKind::WebLink)]
+        );
+    }
+
+    #[test]
+    fn pass_through_folder_not_trashed() {
+        use crate::sync::filter::{PathFilter, Side, Verdict};
+        let root: crate::config::SyncRoot = toml::from_str(
+            "local_path='/s'\nbox_folder_id='1'\ndirection='upload'\nrules=['EXC **','INC a/b']",
+        )
+        .unwrap();
+        let filter = PathFilter::new(&root, Side::Remote);
+        assert_eq!(filter.verdict("a", true), Verdict::PassThrough);
+        let list: Vec<SkippedRemote> = ["a", "a/b", "c"]
+            .into_iter()
+            .filter(|p| !filter.allows(p, true))
+            .map(|p| skipped(p, RemoteKind::Folder, true))
+            .collect();
+        assert_eq!(
+            trash_actions(&list, true, |p| filter.is_control_file(p)),
+            [trash_remote("c", RemoteKind::Folder)]
+        );
+    }
+
+    #[test]
+    fn keep_unreadable_drops_the_trash_of_that_path() {
+        let actions = vec![
+            trash_remote("d", RemoteKind::WebLink),
+            trash_remote("e", RemoteKind::Folder),
+        ];
+        assert_eq!(
+            keep_unreadable(actions, &unreadable(&["d"]), &[]),
+            [trash_remote("e", RemoteKind::Folder)]
+        );
     }
 
     /// The position of the Box delete of `path`.

@@ -1158,6 +1158,7 @@ fn describe_action(action: &sync::reconciler::SyncAction) -> (&'static str, &str
         SyncAction::Download { relative_path, .. } => ("download", relative_path),
         SyncAction::DeleteLocal { relative_path } => ("del-local", relative_path),
         SyncAction::DeleteRemote { relative_path, .. } => ("del-remote", relative_path),
+        SyncAction::TrashRemote { relative_path, .. } => ("del-remote", relative_path),
         SyncAction::CreateLocalDir { relative_path } => ("mkdir", relative_path),
         SyncAction::CreateRemoteDir { relative_path, .. } => ("mkdir-remote", relative_path),
         SyncAction::Conflict { relative_path, .. } => ("conflict", relative_path),

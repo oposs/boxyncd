@@ -91,8 +91,9 @@ impl BoxClient {
     }
 
     /// Delete an empty folder. Box refuses a folder that still holds items
-    /// (error code `folder_not_empty`); boxyncd never deletes a folder
-    /// together with its content.
+    /// (error code `folder_not_empty`), so a two-way root never deletes a
+    /// folder together with its content. Only the folders an upload-only root
+    /// skips go with their content, see [`Self::delete_folder_recursive`].
     ///
     /// Sent without `If-Match`: a folder's etag changes whenever its children
     /// change, so a stored one is stale as soon as the children are deleted.
@@ -109,7 +110,6 @@ impl BoxClient {
     /// Delete a folder together with everything in it. Only for upload-only
     /// roots, where the local folder is the master and changes on Box are
     /// undone. Two-way roots use [`Self::delete_folder`].
-    #[allow(dead_code)] // used by upload-only roots
     pub async fn delete_folder_recursive(&self, folder_id: &str) -> Result<()> {
         let resp = self
             .api_request(Method::DELETE, &format!("/folders/{folder_id}"))

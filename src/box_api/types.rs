@@ -49,6 +49,9 @@ impl BoxItem {
     pub fn is_folder(&self) -> bool {
         self.item_type == "folder"
     }
+    pub fn is_web_link(&self) -> bool {
+        self.item_type == "web_link"
+    }
 }
 
 /// Full file metadata from GET /files/{id}.

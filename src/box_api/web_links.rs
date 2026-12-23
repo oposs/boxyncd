@@ -5,7 +5,6 @@ use super::client::BoxClient;
 
 impl BoxClient {
     /// Delete a web link (bookmark) on Box.
-    #[allow(dead_code)] // used by upload-only roots
     pub async fn delete_web_link(&self, web_link_id: &str) -> Result<()> {
         let resp = self
             .api_request(Method::DELETE, &format!("/web_links/{web_link_id}"))

@@ -401,10 +401,10 @@ impl SyncEngine {
             .await?
             .entries;
         let remote = match self
-            .walk_remote_tree(&root.box_folder_id, "", &remote_filter)
+            .walk_remote_tree(&root.box_folder_id, "", &remote_filter, false)
             .await
         {
-            Ok((r, _)) => Some(r),
+            Ok((r, _, _)) => Some(r),
             Err(e) => {
                 tracing::warn!(
                     root = %root.local_path.display(),
