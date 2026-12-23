@@ -1834,9 +1834,9 @@ impl SyncEngine {
         }
     }
 
-    /// Ask Box where an item is now: below the Box folder of the root, in the
-    /// folder tracked for `relative_path` and under its name, or not. An error means that Box
-    /// gave no usable answer.
+    /// Ask Box where an item is now: at `relative_path` below the Box folder of
+    /// the root and in the folder tracked for it, or not. An error means that
+    /// Box gave no usable answer.
     async fn box_item_place(
         &self,
         root_index: i64,
@@ -1872,11 +1872,8 @@ impl SyncEngine {
         let expected = self
             .resolve_parent_id_from_db(relative_path, root_index)
             .await?;
-        // The tree walk builds paths from the Box names as they are, so an
-        // item renamed in place is not at the tracked path any more.
-        let tracked_name = relative_path.rsplit('/').next().unwrap_or(relative_path);
-        let as_tracked = name == tracked_name
-            && path.entries.iter().any(|f| f.id == *root_folder)
+        let as_tracked = path_below_root(&path, root_folder, &name)?.as_deref()
+            == Some(relative_path)
             && expected.is_some_and(|id| id == parent.id);
         Ok(if as_tracked {
             BoxItemPlace::AsTracked
@@ -1886,23 +1883,24 @@ impl SyncEngine {
     }
 
     /// Whether the tracked Box folders that receive something when
-    /// `relative_path` is sent are still in the Box folder of the root: its
-    /// parent, or for a parent not yet on Box the folder the missing ones are
-    /// created in.
+    /// `relative_path` is sent are still at their tracked paths in the Box
+    /// folder of the root: its parent, or for a parent not yet on Box the
+    /// folder the missing ones are created in.
     async fn receivers_in_root(&self, root_index: i64, relative_path: &str) -> Result<bool> {
         let root_folder = &self.config.sync[root_index as usize].box_folder_id;
-        let mut last_tracked = root_folder.clone();
+        let mut last_tracked = (root_folder.clone(), "");
         let mut receivers = Vec::new();
         for (end, _) in relative_path.match_indices('/') {
-            let entry = state::get_by_path(&self.pool, root_index, &relative_path[..end]).await?;
+            let folder_path = &relative_path[..end];
+            let entry = state::get_by_path(&self.pool, root_index, folder_path).await?;
             match entry.and_then(|e| e.box_id) {
-                Some(box_id) => last_tracked = box_id,
+                Some(box_id) => last_tracked = (box_id, folder_path),
                 None => receivers.push(last_tracked.clone()),
             }
         }
         receivers.push(last_tracked);
         receivers.dedup();
-        for folder_id in receivers.iter().filter(|id| *id != root_folder) {
+        for (folder_id, tracked_path) in receivers.iter().filter(|(id, _)| id != root_folder) {
             let folder = match self.client.get_folder_info(folder_id).await {
                 Ok(folder) => folder,
                 Err(e) if classify_delete_error(&e) == DeleteFailure::NotFound => return Ok(false),
@@ -1911,11 +1909,11 @@ impl SyncEngine {
             if folder.item_status.as_deref() == Some("trashed") {
                 return Ok(false);
             }
-            anyhow::ensure!(
-                folder.path_collection.is_some(),
-                "Box did not tell where folder {folder_id} is"
-            );
-            if !folder.ancestor_ids().contains(root_folder) {
+            let Some(above) = &folder.path_collection else {
+                anyhow::bail!("Box did not tell where folder {folder_id} is");
+            };
+            let path = path_below_root(above, root_folder, &folder.name)?;
+            if path.as_deref() != Some(*tracked_path) {
                 return Ok(false);
             }
         }
@@ -2952,6 +2950,31 @@ fn is_stale_trash_event(root: &SyncRoot, event: &RemoteEvent, tracked: Option<&S
             (event.box_id.as_deref(), tracked.and_then(|t| t.box_id.as_deref())),
             (Some(trashed), Some(current)) if trashed != current
         )
+}
+
+/// The path below the Box folder `root_folder` of an item with this name in the
+/// folders `above`, or `None` when the item is not in that folder. It is built
+/// from the Box names as they are, like the paths of the tree walk, so it
+/// differs from the tracked path once the item or a folder above it was renamed
+/// or moved. Fails when Box left out the name of a folder.
+fn path_below_root(
+    above: &crate::box_api::types::PathCollection,
+    root_folder: &str,
+    name: &str,
+) -> Result<Option<String>> {
+    let Some(root_at) = above.entries.iter().position(|f| f.id == root_folder) else {
+        return Ok(None);
+    };
+    let mut path = String::new();
+    for folder in &above.entries[root_at + 1..] {
+        let Some(folder_name) = &folder.name else {
+            anyhow::bail!("Box did not tell the name of folder {}", folder.id);
+        };
+        path.push_str(folder_name);
+        path.push('/');
+    }
+    path.push_str(name);
+    Ok(Some(path))
 }
 
 /// Whether a stat error means that there is nothing at the path.
@@ -4780,13 +4803,23 @@ mod guard_tests {
             self.place_as(id, name, above);
         }
 
-        /// Like `place`, for an item with this name on Box.
+        /// Like `place`, for an item with this name on Box. The folders above
+        /// have the names given to them before ("fd": "d", others: their ID).
         fn place_as(&self, id: &str, name: &str, above: Option<&[&str]>) {
             let mut info = serde_json::json!({
                 "id": id, "name": name, "size": 1, "sha1": "x", "item_status": "active"
             });
             if let Some(above) = above {
-                let entries: Vec<_> = above.iter().map(|a| serde_json::json!({"id": a})).collect();
+                let folders = self.engine.client.test_folder_info.lock().unwrap();
+                let name_of = |id: &str| match folders.as_ref().unwrap().get(id) {
+                    Some(folder) => folder.name.clone(),
+                    None if id == "fd" => "d".to_string(),
+                    None => id.to_string(),
+                };
+                let entries: Vec<_> = above
+                    .iter()
+                    .map(|a| serde_json::json!({"id": a, "name": name_of(a)}))
+                    .collect();
                 info["parent"] = serde_json::json!({"id": above.last().unwrap()});
                 info["path_collection"] = serde_json::json!({ "entries": entries });
             }
@@ -4977,6 +5010,134 @@ mod guard_tests {
         f.local_change("d").await;
         assert!(f.writes().is_empty());
         assert_eq!(f.tracked().await, ["d", "d/t.txt"]);
+    }
+
+    /// Folder "d" was renamed on Box, or moved to another folder of the root:
+    /// what is in it is not at the tracked paths any more.
+    #[tokio::test]
+    async fn events_leave_the_content_of_a_renamed_box_folder() {
+        let file = |id: &str, name: &str| {
+            let mut item = box_item("file", name);
+            item.id = id.into();
+            item
+        };
+        type Place = (
+            &'static str,
+            &'static [&'static str],
+            &'static [&'static str],
+        );
+        let renamed: Place = ("e", &["0", "123"], &["0", "123", "fd"]);
+        let moved: Place = ("d", &["0", "123", "o"], &["0", "123", "o", "fd"]);
+        for (name, folder_above, file_above) in [renamed, moved] {
+            for case in [
+                "local delete",
+                "box edit",
+                "new on box",
+                "new local",
+                "new folder",
+            ] {
+                let f = MovedFixture::new(true, "123").await;
+                let p = f.root.path();
+                f.place_as("fd", name, Some(folder_above));
+                f.place("ft", Some(file_above));
+                f.place("new", Some(file_above));
+                let on_box = vec![file("ft", "t.txt")];
+                *f.engine.client.test_folders.lock().unwrap() =
+                    Some([("fd".into(), on_box.clone())].into());
+                match case {
+                    "local delete" => {
+                        f.delete_locally("d/t.txt");
+                        f.local_change("d/t.txt").await;
+                    }
+                    "box edit" => f.box_change("ft", "t.txt").await,
+                    "new on box" => f.box_change("new", "new.txt").await,
+                    "new local" => {
+                        std::fs::write(p.join("d/y.txt"), b"y").unwrap();
+                        f.local_change("d/y.txt").await;
+                    }
+                    _ => {
+                        std::fs::create_dir(p.join("d/p")).unwrap();
+                        f.local_change("d/p").await;
+                    }
+                }
+                assert!(f.writes().is_empty(), "{case} {name}");
+                assert_eq!(f.tracked().await, ["d", "d/t.txt"], "{case} {name}");
+
+                // The full pass sees the real tree and makes it match.
+                let mut folders = vec![("fd", on_box)];
+                if name == "e" {
+                    folders.push(("123", vec![box_folder("fd", "e")]));
+                } else {
+                    folders.push(("123", vec![box_folder("o", "o")]));
+                    folders.push(("o", vec![box_folder("fd", "d")]));
+                }
+                f.full_pass(&folders).await;
+                let writes = f.writes();
+                let mut expected = vec![
+                    "create folder d in 123",
+                    "delete file ft",
+                    "delete folder fd",
+                ];
+                match case {
+                    "local delete" => {}
+                    "new local" => {
+                        expected.extend(["upload t.txt to new-d", "upload y.txt to new-d"])
+                    }
+                    "new folder" => {
+                        expected.extend(["upload t.txt to new-d", "create folder p in new-d"])
+                    }
+                    _ => expected.push("upload t.txt to new-d"),
+                }
+                for write in expected {
+                    assert!(
+                        writes.iter().any(|w| w == write),
+                        "{case} {name}: {writes:?}"
+                    );
+                }
+                assert!(!writes.iter().any(|w| w.ends_with("to fd")), "{writes:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn events_wait_when_box_leaves_out_a_folder_name() {
+        let f = MovedFixture::new(true, "123").await;
+        f.place("ft", IN_D);
+        let client = &f.engine.client;
+        for file in client
+            .test_files
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .values_mut()
+        {
+            file.path_collection.as_mut().unwrap().entries[2].name = None;
+        }
+        // The same for "d", which would receive the new file.
+        f.place("fd", Some(&["0", "123", "o"]));
+        for folder in client
+            .test_folder_info
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .values_mut()
+        {
+            folder.path_collection.as_mut().unwrap().entries[2].name = None;
+        }
+        *client.test_folders.lock().unwrap() = Some([("fd".into(), Vec::new())].into());
+        std::fs::write(f.root.path().join("d/y.txt"), b"y").unwrap();
+        f.delete_locally("d/t.txt");
+        for path in ["d/t.txt", "d/y.txt"] {
+            let log = warnings_of(async {
+                f.local_change(path).await;
+                true
+            })
+            .await;
+            assert!(log.contains("cannot check where the item is"), "{log}");
+        }
+        assert!(f.writes().is_empty());
     }
 
     /// The folder is in its place, a file in it is not, or Box gives no
