@@ -72,6 +72,15 @@ pub enum ResumeReport {
     RefusedUploadOnly,
 }
 
+/// What a dry-run found for one root.
+#[derive(Debug)]
+pub enum DryRunPlan {
+    /// The filter file is not confirmed yet, so the root syncs nothing.
+    WaitsForFilter,
+    /// The actions a sync would take now.
+    Actions(Vec<SyncAction>),
+}
+
 /// Whether the missing paths of a suspended root can be accepted as deleted.
 #[derive(Debug, PartialEq, Eq)]
 pub enum MissingCheck {
@@ -233,7 +242,7 @@ impl SyncEngine {
     }
 
     /// Dry-run: walk trees, reconcile, and return actions per root without executing.
-    pub async fn dry_run(&self) -> Vec<(usize, Result<Vec<SyncAction>>)> {
+    pub async fn dry_run(&self) -> Vec<(usize, Result<DryRunPlan>)> {
         let mut results = Vec::new();
         for (index, root) in self.config.sync.iter().enumerate() {
             let root_index = index as i64;
@@ -253,7 +262,7 @@ impl SyncEngine {
                     self.root_filter(root_index, Side::Local).await?,
                     self.root_filter(root_index, Side::Remote).await?,
                 ) else {
-                    return Ok(Vec::new());
+                    return Ok(DryRunPlan::WaitsForFilter);
                 };
 
                 let (remote_tree, remote_unsynced, skipped) = self
@@ -275,7 +284,7 @@ impl SyncEngine {
                         &skipped,
                     )
                     .await?;
-                Ok(plan.actions)
+                Ok(DryRunPlan::Actions(plan.actions))
             }
             .await;
 
@@ -6068,7 +6077,9 @@ mod guard_tests {
         *engine.client.test_folders.lock().unwrap() =
             Some([("123".into(), vec![box_item("file", "box-only.txt")])].into());
 
-        let plan = engine.dry_run().await.remove(0).1.unwrap();
+        let super::DryRunPlan::Actions(plan) = engine.dry_run().await.remove(0).1.unwrap() else {
+            panic!("the root has no filter file to wait for");
+        };
         assert!(
             plan.iter().any(|a| matches!(a,
                 super::SyncAction::DeleteRemote { relative_path, .. }
@@ -6107,7 +6118,10 @@ mod guard_tests {
         engine.sync_root(0).await.unwrap();
         assert!(!state::is_suspended(&pool, 0).await.unwrap());
         engine.sync_local_change(0, "a.txt").await.unwrap();
-        assert!(engine.dry_run().await.remove(0).1.unwrap().is_empty());
+        assert!(matches!(
+            engine.dry_run().await.remove(0).1.unwrap(),
+            super::DryRunPlan::WaitsForFilter
+        ));
         assert_eq!(state::get_all_for_root(&pool, 0).await.unwrap().len(), 1);
     }
 

@@ -1022,10 +1022,13 @@ async fn run_dry_run(cfg: &config::Config) -> i32 {
             // Find our root's result
             if let Some((_, ref result)) = results.into_iter().find(|(idx, _)| *idx == i) {
                 match result {
-                    Ok(actions) if actions.is_empty() => {
+                    Ok(sync::DryRunPlan::WaitsForFilter) => {
+                        println!("  Sync preview:  {}", waiting_preview(root));
+                    }
+                    Ok(sync::DryRunPlan::Actions(actions)) if actions.is_empty() => {
                         println!("  Sync preview:  up to date");
                     }
-                    Ok(actions) => {
+                    Ok(sync::DryRunPlan::Actions(actions)) => {
                         println!("  Sync preview:  {} action(s)", actions.len());
                         for action in actions {
                             let (verb, path) = describe_action(action);
@@ -1061,6 +1064,20 @@ async fn run_dry_run(cfg: &config::Config) -> i32 {
         );
         1
     }
+}
+
+/// The dry-run preview of a root whose filter file is not confirmed yet.
+fn waiting_preview(root: &config::SyncRoot) -> String {
+    let report = root.local_path.join(root.report_rel().unwrap_or_default());
+    let hint = if report.exists() {
+        ""
+    } else {
+        " (not written yet; `start` and `sync-now` write it)"
+    };
+    format!(
+        "waiting for confirmation of the filter file, nothing syncs\n    report: {}{hint}",
+        report.display()
+    )
 }
 
 /// Resolve a target (path or index) to root indices; None => all suspended.
@@ -1413,6 +1430,24 @@ mod tests {
         let exit = run_resume(&engine, &pool, &cfg, None, ResumeMode::FromBox).await;
         assert_eq!(exit, 1);
         assert!(sync::state::is_suspended(&pool, 0).await.unwrap());
+    }
+
+    #[test]
+    fn dry_run_names_the_report_of_a_waiting_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut root: config::SyncRoot =
+            toml::from_str("local_path='/s'\nbox_folder_id='1'\nfilter_file='sub/f.txt'").unwrap();
+        root.local_path = dir.path().to_path_buf();
+        let report = dir.path().join("sub/f-report.txt");
+        let text = waiting_preview(&root);
+        assert!(text.starts_with("waiting for confirmation"), "{text}");
+        assert!(text.contains(report.to_str().unwrap()), "{text}");
+        assert!(text.contains("not written yet"), "{text}");
+
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(&report, b"r").unwrap();
+        let text = waiting_preview(&root);
+        assert!(text.ends_with(report.to_str().unwrap()), "{text}");
     }
 
     #[test]

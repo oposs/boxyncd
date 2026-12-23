@@ -1249,7 +1249,11 @@ mod tests {
         assert!(line("(top level)").contains("1 file    100 B"));
 
         // The pass that follows moves just these.
-        let actions = f.engine.dry_run().await.remove(0).1.unwrap();
+        let crate::sync::DryRunPlan::Actions(actions) =
+            f.engine.dry_run().await.remove(0).1.unwrap()
+        else {
+            panic!("the filter is confirmed");
+        };
         let mut trashed: Vec<(&str, RemoteKind)> = actions
             .iter()
             .filter_map(|a| match a {
