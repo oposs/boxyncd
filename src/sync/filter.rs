@@ -151,8 +151,9 @@ pub fn rules_key(local_path: &Path, rules: &FilterRules) -> String {
 }
 
 /// The confirmation key of a root's filter file. For an upload-only root it
-/// also covers the direction and the rules in `config.toml`: they decide what
-/// is moved to the Box trash, so a change of them needs a new confirmation.
+/// also covers the direction, the Box folder and the rules in `config.toml`:
+/// they decide what is moved to the Box trash, so a change of them needs a new
+/// confirmation.
 /// For a two-way root it is `rules_key`.
 pub fn root_rules_key(root: &SyncRoot, rules: &FilterRules) -> String {
     if !root.is_upload_only() {
@@ -168,6 +169,7 @@ pub fn root_rules_key(root: &SyncRoot, rules: &FilterRules) -> String {
     part("rules-v2");
     part(&root.local_path.display().to_string());
     part("direction=upload");
+    part(&root.box_folder_id);
     let config_rules = root.rule_list();
     part(&config_rules.len().to_string());
     for rule in &config_rules {
@@ -826,6 +828,18 @@ mod tests {
         assert_ne!(dak, key("upload", &["EXC **", "INC DASY"]));
         assert_ne!(dak, key("upload", &["INC DAK", "EXC **"]));
         assert_ne!(dak, key("both", &["EXC **", "INC DAK"]));
+    }
+
+    #[test]
+    fn root_rules_key_upload_covers_the_box_folder() {
+        let rules = parse_filter("INC DAK").rules;
+        let key = |direction: &str, box_folder_id: &str| {
+            let mut root = root_with_rules(direction, &["INC *"]);
+            root.box_folder_id = box_folder_id.into();
+            root_rules_key(&root, &rules)
+        };
+        assert_ne!(key("upload", "1"), key("upload", "2"));
+        assert_eq!(key("both", "1"), key("both", "2"));
     }
 
     #[test]

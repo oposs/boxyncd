@@ -200,10 +200,12 @@ files (filter file template, filter report, local alert file).
   reached at start, the upload-only root does not sync until the check has
   passed. (My call.)
 - **Config rules need confirmation.** For an upload-only root with a filter
-  file, the confirmation key covers the root's `direction` and its
-  `config.toml` rules as well as the filter-file rules. After an admin changes
-  those rules (or switches the root to upload), the root waits until the new
-  report is confirmed, by the share user or by an admin adding the `CNF` line.
+  file, the confirmation key covers the root's `direction`, its
+  `box_folder_id` and its `config.toml` rules as well as the filter-file
+  rules. The Box folder is part of it because another folder holds other files,
+  and no report has shown yet which of them would be trashed. After an admin
+  changes one of these settings, the root waits until the new report is
+  confirmed, by the share user or by an admin adding the `CNF` line.
   The key of two-way roots stays as it is, so their confirmations stay valid.
   A new report must appear without anyone touching the filter file: the
   "file unchanged, report exists" shortcut in `process_filter_file` also

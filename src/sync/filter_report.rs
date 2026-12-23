@@ -607,7 +607,7 @@ pub fn render(input: &ReportInput) -> String {
             if input.direction == Direction::Upload {
                 let _ = writeln!(
                     out,
-                    "You also need a new key when the rules for this folder in the configuration of boxyncd change."
+                    "You also need a new key when the Box folder or the rules for this folder change in the configuration of boxyncd."
                 );
             }
         }

@@ -476,7 +476,7 @@ pub fn report_is_current(
 /// the one the rules and the root's configuration give now. That leaves out
 /// a key of another version (a 0.10 daemon still running after the
 /// migration, which checked the rules under the unordered reading) and, for
-/// an upload-only root, a changed direction or changed config rules.
+/// an upload-only root, a changed direction, Box folder or config rules.
 pub fn confirmed_rules(root: &SyncRoot, st: &FilterState) -> Option<FilterRules> {
     if st.local_path != root.local_path.display().to_string()
         || root.filter_rel().as_deref() != Some(st.filter_file.as_str())
@@ -1071,6 +1071,33 @@ mod tests {
         f.write(FILTER, &format!("INC *.txt\nCNF {new_key}\n"));
         assert!(f.process().await);
         assert!(!f.is_waiting().await);
+    }
+
+    #[tokio::test]
+    async fn box_folder_change_needs_a_new_confirmation() {
+        let mut f = Fixture::upload(&["INC *"]).await;
+        f.box_has(&[("1", &[]), ("2", &[("file", "3", "other.txt", 5)])]);
+        f.write("a.txt", "a");
+        let old_key = f.activate("INC a.txt").await;
+        assert!(!f.is_waiting().await);
+
+        f.engine.config.sync[0].box_folder_id = "2".into();
+        assert!(f.is_waiting().await);
+        let file_before = f.read(FILTER);
+        assert!(!f.process().await);
+        assert_eq!(f.read(FILTER), file_before);
+        assert!(f.is_waiting().await);
+        let new_key = f.key("INC a.txt");
+        assert_ne!(new_key, old_key);
+        let report = f.report();
+        assert!(report.starts_with("STATUS: NOT ACTIVE"), "{report}");
+        assert!(report.contains(&format!("CNF {new_key}")), "{report}");
+        // It shows what the new folder would lose.
+        let trash = report
+            .lines()
+            .find(|l| l.contains("Will be moved to the Box trash"))
+            .unwrap();
+        assert!(trash.contains("1 file    5 B"), "{trash}");
     }
 
     #[tokio::test]
