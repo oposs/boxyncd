@@ -479,11 +479,11 @@ impl SyncEngine {
     }
 
     /// Walk the local tree of a root and work out what a pass has to do, from
-    /// the listed Box tree and the DB baseline. An upload-only root whose
-    /// local folder went away since the first check is an error, so nothing
-    /// is executed. Such a root also trashes `skipped` Box items, before
-    /// anything else: one can hold the name of a file or folder this pass
-    /// creates.
+    /// the listed Box tree and the DB baseline. A local folder that went away
+    /// since the first check is an error, so nothing is executed; only a
+    /// two-way root that tracks nothing may be empty. An upload-only root also
+    /// trashes `skipped` Box items, before anything else: one can hold the name
+    /// of a file or folder this pass creates.
     async fn plan_root(
         &self,
         root_index: i64,
@@ -505,14 +505,19 @@ impl SyncEngine {
         let walk = self
             .walk_local_tree(base_path, local_filter, &db_by_path, true)
             .await?;
-        if root.is_upload_only() {
+        // A two-way root that tracks nothing deletes nothing, and its first
+        // sync fills an empty folder.
+        if root.is_upload_only() || !db_entries.is_empty() {
             // Listing Box takes time: the share may have been unmounted since
-            // the check before it, and its files would look deleted.
+            // the check before it, and its files would look deleted. An error
+            // instead of a suspension: a dry-run gets here too and must not
+            // write to the DB, and the next pass suspends the root if the
+            // folder is still empty.
             let has_content = root_has_content_at(base_path, local_filter, self.charset()).await;
             anyhow::ensure!(
                 walk_is_trusted(&walk, has_content),
-                "local folder of an upload-only root is empty or missing after reading it \
-                 (file system not mounted?), nothing was changed on Box"
+                "local folder is empty or missing after reading it \
+                 (file system not mounted?), nothing was changed"
             );
         }
 
@@ -1749,30 +1754,30 @@ impl SyncEngine {
     }
 
     /// Whether an event may run `action`, which was decided for the Box item
-    /// `remote`. Only an upload-only root is checked.
+    /// `remote`.
     ///
     /// A Box call lies between the vanished-root gate and the look at the
     /// local path, so the root may have been unmounted in between: a Box
     /// delete needs the gate to pass once more.
     ///
-    /// The tracked Box IDs date from the last sync. When a tracked folder was
-    /// moved to another place on Box, a file added there would be trashed
-    /// as "new on Box", so Box has to confirm the place first. Without that
-    /// nothing changes and the next full pass, which lists the real tree,
-    /// decides.
+    /// The rest holds for an upload-only root only. The tracked Box IDs date
+    /// from the last sync. When a tracked folder was moved to another place on
+    /// Box, a file added there would be trashed as "new on Box", so Box has to
+    /// confirm the place first. Without that nothing changes and the next full
+    /// pass, which lists the real tree, decides.
     async fn event_action_allowed(
         &self,
         root_index: i64,
         action: &SyncAction,
         remote: Option<&RemoteEntry>,
     ) -> Result<bool> {
-        if !self.config.sync[root_index as usize].is_upload_only() {
-            return Ok(true);
-        }
         if matches!(action, SyncAction::DeleteRemote { .. })
             && !self.targeted_guard(root_index).await?
         {
             return Ok(false);
+        }
+        if !self.config.sync[root_index as usize].is_upload_only() {
+            return Ok(true);
         }
         let in_place = match action {
             SyncAction::DeleteRemote {
@@ -3279,10 +3284,9 @@ pub(crate) struct LocalWalk {
     unreadable: HashSet<String>,
 }
 
-/// Whether the walk of an upload-only root may lead to Box deletes: it found
-/// something, and the folder still has content (`has_content`, probed after
-/// the walk). The first catches an unmount before the walk, the second one
-/// during it.
+/// Whether the walk of a root may lead to Box deletes: it found something, and
+/// the folder still has content (`has_content`, probed after the walk). The
+/// first catches an unmount before the walk, the second one during it.
 fn walk_is_trusted(walk: &LocalWalk, has_content: bool) -> bool {
     has_content && !(walk.entries.is_empty() && walk.unreadable.is_empty())
 }
@@ -4867,7 +4871,7 @@ mod guard_tests {
 
     /// The share was unmounted after the first check of an event.
     #[tokio::test]
-    async fn upload_root_event_delete_checks_the_folder_again() {
+    async fn event_delete_checks_the_folder_again() {
         let root = tempfile::tempdir().unwrap();
         let tokens = tempfile::tempdir().unwrap();
         let p = root.path();
@@ -4895,14 +4899,17 @@ mod guard_tests {
             Some([("b".into(), serde_json::from_value(in_root).unwrap())].into());
 
         std::fs::write(p.join("b.txt"), b"b").unwrap();
-        assert!(upload.event_action_allowed(0, &delete, None).await.unwrap());
+        for engine in [&upload, &both] {
+            assert!(engine.event_action_allowed(0, &delete, None).await.unwrap());
+        }
 
         std::fs::remove_file(p.join("b.txt")).unwrap();
         assert!(upload.event_action_allowed(0, &record, None).await.unwrap());
-        assert!(both.event_action_allowed(0, &delete, None).await.unwrap());
-        assert!(!state::is_suspended(&both_pool, 0).await.unwrap());
-        assert!(!upload.event_action_allowed(0, &delete, None).await.unwrap());
-        assert!(state::is_suspended(&pool, 0).await.unwrap());
+        for (engine, pool) in [(&upload, &pool), (&both, &both_pool)] {
+            assert!(!state::is_suspended(pool, 0).await.unwrap());
+            assert!(!engine.event_action_allowed(0, &delete, None).await.unwrap());
+            assert!(state::is_suspended(pool, 0).await.unwrap());
+        }
     }
 
     /// Root on Box folder `box_root` that tracks the folder "d" (Box ID
@@ -5470,26 +5477,48 @@ mod guard_tests {
     /// The share was unmounted while Box was listed: the first check passed,
     /// the walk sees the empty mount point.
     #[tokio::test]
-    async fn upload_root_unmounted_during_a_pass_plans_nothing() {
+    async fn root_unmounted_during_a_pass_plans_nothing() {
         let root = tempfile::tempdir().unwrap();
         let tokens = tempfile::tempdir().unwrap();
         let pool = mem_pool().await;
         let upload = upload_engine(root.path(), tokens.path(), pool.clone());
         let both = targeted_engine(root.path(), tokens.path(), &[], &[], mem_pool().await);
 
-        let plan = planned_box_deletes(&upload, &["a.txt"]).await;
-        assert!(plan.is_err(), "planned {plan:?}");
-        assert!(!state::is_suspended(&pool, 0).await.unwrap());
-        assert_eq!(
-            planned_box_deletes(&both, &["a.txt"]).await.unwrap(),
-            ["a.txt"]
-        );
+        for engine in [&upload, &both] {
+            let plan = planned_box_deletes(engine, &["a.txt"]).await;
+            assert!(plan.is_err(), "planned {plan:?}");
+            assert!(!state::is_suspended(&engine.pool, 0).await.unwrap());
+        }
 
         // With another file there, a missing one was really deleted.
         std::fs::write(root.path().join("b.txt"), b"b").unwrap();
+        for engine in [&upload, &both] {
+            assert_eq!(
+                planned_box_deletes(engine, &["a.txt"]).await.unwrap(),
+                ["a.txt"]
+            );
+        }
+    }
+
+    /// A two-way root that tracks nothing takes everything from Box, also
+    /// into an empty folder.
+    #[tokio::test]
+    async fn two_way_first_sync_fills_an_empty_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let tokens = tempfile::tempdir().unwrap();
+        let engine = targeted_engine(root.path(), tokens.path(), &[], &[], mem_pool().await);
+        let remote = vec![remote_entry("a.txt", "b", "2025-01-01T00:00:00Z")];
+        let none = super::UnsyncedDirs::new();
+        let plan = engine
+            .plan_root(0, &default_filter(), &[], remote, &none, &[])
+            .await
+            .unwrap();
         assert_eq!(
-            planned_box_deletes(&upload, &["a.txt"]).await.unwrap(),
-            ["a.txt"]
+            plan.actions,
+            [super::SyncAction::Download {
+                relative_path: "a.txt".into(),
+                box_id: "b".into(),
+            }]
         );
     }
 
