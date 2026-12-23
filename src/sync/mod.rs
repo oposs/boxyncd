@@ -72,6 +72,23 @@ pub enum ResumeReport {
     RefusedUploadOnly,
 }
 
+/// Whether the missing paths of a suspended root can be accepted as deleted.
+#[derive(Debug, PartialEq, Eq)]
+pub enum MissingCheck {
+    /// Yes: these tracked paths are missing locally.
+    Acceptable(Vec<String>),
+    /// No: Box may be the better copy of a root that syncs both ways.
+    TwoWay,
+    NotSuspended,
+    /// No: which paths count is open until the filter file is confirmed.
+    FilterWaiting,
+    /// No: the local folder does not pass the vanished-root gate, for this
+    /// reason. All its files would count as deleted.
+    NoContent(String),
+    /// No: whether this path exists cannot be told, because of this error.
+    Unreadable(String, String),
+}
+
 impl From<ResumeOutcome> for ResumeReport {
     fn from(o: ResumeOutcome) -> Self {
         match o {
@@ -2578,8 +2595,9 @@ impl SyncEngine {
         let base_path = &root.local_path;
         let now = chrono::Utc::now().to_rfc3339();
         let cli = self.config.cli_prefix();
-        // An upload-only root never takes anything from Box, so it has one way
-        // to recover and needs no letters.
+        // An upload-only root never takes anything from Box. The option that
+        // deletes the missing files on Box is left to the refusal of `resume`,
+        // which names them: Box users read this file too.
         let how_to_fix = if root.is_upload_only() {
             format!(
                 "\x20 Restore the folder so it contains ALL its files, then:\n\
@@ -2684,12 +2702,59 @@ impl SyncEngine {
         if !missing.is_empty() {
             return Ok(ResumeOutcome::RefusedMissing(missing));
         }
-        // Clean up breadcrumbs, then clear suspension.
-        let local_alert = base_path.join(reconciler::ALERT_FILENAME);
+        self.release_root(root_index).await?;
+        Ok(ResumeOutcome::Resumed)
+    }
+
+    /// Delete both alert files of a root and clear its suspension. The next
+    /// full pass runs with all its checks.
+    pub async fn release_root(&self, root_index: i64) -> Result<()> {
+        let root = &self.config.sync[root_index as usize];
+        let local_alert = root.local_path.join(reconciler::ALERT_FILENAME);
         let _ = tokio::fs::remove_file(&local_alert).await;
         self.delete_box_alert(root_index).await;
-        state::clear_suspension(&self.pool, root_index).await?;
-        Ok(ResumeOutcome::Resumed)
+        state::clear_suspension(&self.pool, root_index).await
+    }
+
+    /// Check whether the tracked paths that are missing from a suspended
+    /// upload-only root can be accepted as deleted. Changes nothing: once the
+    /// caller releases the root, the next full pass deletes them on Box.
+    pub async fn check_missing(&self, root_index: i64) -> Result<MissingCheck> {
+        let root = &self.config.sync[root_index as usize];
+        let entries = state::get_all_for_root(&self.pool, root_index).await?;
+        if !root.is_upload_only() {
+            return Ok(MissingCheck::TwoWay);
+        }
+        if !state::is_suspended(&self.pool, root_index).await? {
+            return Ok(MissingCheck::NotSuspended);
+        }
+        let RootFilter::Ready(filter) = self.root_filter(root_index, Side::Local).await? else {
+            return Ok(MissingCheck::FilterWaiting);
+        };
+
+        let mut missing = Vec::new();
+        for entry in &entries {
+            let rel = &entry.relative_path;
+            let full = sync_path::local_path(&root.local_path, rel, self.charset());
+            match tokio::fs::symlink_metadata(&full).await {
+                Ok(_) => {}
+                Err(e) if means_absent(&e) => missing.push(rel.clone()),
+                Err(e) => return Ok(MissingCheck::Unreadable(rel.clone(), e.to_string())),
+            }
+        }
+        missing.sort();
+
+        // After the look at the files: a share unmounted meanwhile shows here.
+        let has_content = root_has_content_at(&root.local_path, &filter, self.charset()).await;
+        let tracked = entries.len() as u64;
+        Ok(
+            match reconciler::evaluate_root_guard(tracked, false, has_content, root.direction()) {
+                reconciler::RootGuard::Ok => MissingCheck::Acceptable(missing),
+                reconciler::RootGuard::Wait(reason) | reconciler::RootGuard::Suspend(reason) => {
+                    MissingCheck::NoContent(reason)
+                }
+            },
+        )
     }
 
     /// Mode B resume: re-download from Box. Refuses an upload-only root, which
@@ -5120,6 +5185,50 @@ mod guard_tests {
         assert!(state::is_suspended(&pool, 0).await.unwrap());
         assert_eq!(state::count_for_root(&pool, 0).await.unwrap(), 1);
         assert_eq!(names_in(root.path()), [ALERT_FILENAME]);
+    }
+
+    #[tokio::test]
+    async fn missing_paths_are_checked_before_they_are_accepted() {
+        use super::MissingCheck;
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let tokens = tempfile::tempdir().unwrap();
+        let p = root.path();
+        std::fs::create_dir(p.join("d")).unwrap();
+        std::fs::write(p.join("d/a.txt"), b"a").unwrap();
+        let pool = mem_pool().await;
+        for path in ["d/a.txt", "gone.txt"] {
+            state::upsert(&pool, &entry(path)).await.unwrap();
+        }
+        let mut engine = upload_engine(p, tokens.path(), pool.clone());
+        let check = async |engine: &SyncEngine| engine.check_missing(0).await.unwrap();
+
+        assert_eq!(check(&engine).await, MissingCheck::NotSuspended);
+        state::suspend(&pool, 0, "test").await.unwrap();
+        assert_eq!(
+            check(&engine).await,
+            MissingCheck::Acceptable(vec!["gone.txt".into()])
+        );
+
+        let locked = make_unreadable(&p.join("d"));
+        let unreadable = check(&engine).await;
+        std::fs::set_permissions(p.join("d"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        if locked {
+            assert!(
+                matches!(&unreadable, MissingCheck::Unreadable(path, _) if path == "d/a.txt"),
+                "{unreadable:?}"
+            );
+        }
+
+        engine.config.sync[0].filter_file = Some("f.txt".into());
+        assert_eq!(check(&engine).await, MissingCheck::FilterWaiting);
+        engine.config.sync[0].filter_file = None;
+        engine.config.sync[0].direction_raw = None;
+        assert_eq!(check(&engine).await, MissingCheck::TwoWay);
+        engine.config.sync[0].direction_raw = Some("upload".into());
+        std::fs::remove_dir_all(p.join("d")).unwrap();
+        assert!(matches!(check(&engine).await, MissingCheck::NoContent(_)));
+        assert!(state::is_suspended(&pool, 0).await.unwrap());
     }
 
     #[tokio::test]
