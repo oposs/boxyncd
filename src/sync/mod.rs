@@ -55,15 +55,16 @@ impl SyncOutcome {
 pub enum ResumeOutcome {
     /// Suspension cleared; normal sync may proceed.
     Resumed,
-    /// Refused: this many tracked paths are still missing locally.
-    RefusedMissing(usize),
+    /// Refused: these tracked paths are still missing locally.
+    RefusedMissing(Vec<String>),
 }
 
 /// Unified CLI-facing resume result across Mode A and Mode B.
 #[derive(Debug)]
 pub enum ResumeReport {
     Resumed,
-    RefusedMissing(usize),
+    /// Refused: these tracked paths are still missing locally.
+    RefusedMissing(Vec<String>),
     /// Refused: these tracked files exist locally but differ from the last
     /// known baseline, so re-pulling from Box would silently overwrite them.
     RefusedModified(Vec<String>),
@@ -75,7 +76,7 @@ impl From<ResumeOutcome> for ResumeReport {
     fn from(o: ResumeOutcome) -> Self {
         match o {
             ResumeOutcome::Resumed => ResumeReport::Resumed,
-            ResumeOutcome::RefusedMissing(n) => ResumeReport::RefusedMissing(n),
+            ResumeOutcome::RefusedMissing(paths) => ResumeReport::RefusedMissing(paths),
         }
     }
 }
@@ -2681,7 +2682,7 @@ impl SyncEngine {
         let entries = state::get_all_for_root(&self.pool, root_index).await?;
         let missing = missing_tracked_paths(base_path, &entries, self.charset()).await;
         if !missing.is_empty() {
-            return Ok(ResumeOutcome::RefusedMissing(missing.len()));
+            return Ok(ResumeOutcome::RefusedMissing(missing));
         }
         // Clean up breadcrumbs, then clear suspension.
         let local_alert = base_path.join(reconciler::ALERT_FILENAME);

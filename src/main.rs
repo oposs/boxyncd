@@ -705,10 +705,10 @@ async fn print_status(pool: &sqlx::SqlitePool, cfg: &config::Config) -> Result<(
                 .map(|r| r.local_path.display().to_string())
                 .unwrap_or_else(|| format!("root #{}", s.sync_root_index));
             println!(
-                "   {path}\n      reason: {}\n      since:  {}\n      fix:    {cli} resume   (or: {cli} resume --from-box)",
+                "   {path}\n      reason: {}\n      since:  {}\n      fix:    {}",
                 s.reason.as_deref().unwrap_or("(unknown)"),
                 s.suspended_at.as_deref().unwrap_or("(unknown)"),
-                cli = cfg.cli_prefix(),
+                resume_commands(cfg, s.sync_root_index as usize),
             );
         }
         println!();
@@ -1113,17 +1113,9 @@ async fn run_resume(
                     eprintln!("  warning: sync after resume failed: {e}");
                 }
             }
-            Ok(sync::ResumeReport::RefusedMissing(n)) => {
+            Ok(sync::ResumeReport::RefusedMissing(missing)) => {
                 had_refusal = true;
-                let from_box = if cfg.sync[idx as usize].is_upload_only() {
-                    String::new()
-                } else {
-                    format!(", or use `{} resume --from-box`", cfg.cli_prefix())
-                };
-                eprintln!(
-                    "refused: {path} — {n} tracked file(s) still missing locally. \
-                     Restore the folder fully{from_box}."
-                );
+                eprintln!("{}", missing_refusal(cfg, idx as usize, &missing));
             }
             Ok(sync::ResumeReport::RefusedModified(files)) => {
                 had_refusal = true;
@@ -1145,6 +1137,45 @@ async fn run_resume(
         }
     }
     if had_refusal { 1 } else { 0 }
+}
+
+/// Why `resume` refuses a root whose tracked paths are `missing` locally. For
+/// an upload-only root this names the first of them: it has no --from-box, so
+/// putting the paths back is the only way out.
+fn missing_refusal(cfg: &config::Config, root_index: usize, missing: &[String]) -> String {
+    let root = &cfg.sync[root_index];
+    let from_box = if root.is_upload_only() {
+        String::new()
+    } else {
+        format!(", or use `{} resume --from-box`", cfg.cli_prefix())
+    };
+    let mut text = format!(
+        "refused: {} — {} tracked file(s) still missing locally. \
+         Restore the folder fully{from_box}.",
+        root.local_path.display(),
+        missing.len()
+    );
+    if root.is_upload_only() {
+        const SHOWN: usize = 10;
+        for path in missing.iter().take(SHOWN) {
+            text.push_str(&format!("\n  missing: {path}"));
+        }
+        if missing.len() > SHOWN {
+            text.push_str(&format!("\n  ... {SHOWN} of {} shown", missing.len()));
+        }
+    }
+    text
+}
+
+/// The commands that release a suspended root. An upload-only root refuses
+/// --from-box.
+fn resume_commands(cfg: &config::Config, root_index: usize) -> String {
+    let cli = cfg.cli_prefix();
+    if cfg.sync.get(root_index).is_some_and(|r| r.is_upload_only()) {
+        format!("{cli} resume")
+    } else {
+        format!("{cli} resume   (or: {cli} resume --from-box)")
+    }
 }
 
 /// Return a human-readable (verb, path) pair for a sync action.
@@ -1214,6 +1245,55 @@ mod tests {
             kind("boxyncd-filter.txt").await,
             LocalChangeKind::Path("boxyncd-filter.txt".into())
         );
+    }
+
+    /// A two-way root /b and an upload-only root /u.
+    fn both_directions() -> config::Config {
+        let mut cfg = config::auth_only_config();
+        for root in [
+            "local_path='/b'\nbox_folder_id='1'",
+            "local_path='/u'\nbox_folder_id='2'\ndirection='upload'",
+        ] {
+            cfg.sync.push(toml::from_str(root).unwrap());
+        }
+        cfg
+    }
+
+    #[test]
+    fn resume_refusal_names_missing_paths_of_an_upload_only_root() {
+        let cfg = both_directions();
+        let missing: Vec<String> = (10..22).map(|i| format!("d/{i}.txt")).collect();
+
+        assert_eq!(
+            missing_refusal(&cfg, 0, &missing),
+            "refused: /b — 12 tracked file(s) still missing locally. \
+             Restore the folder fully, or use `boxyncd resume --from-box`."
+        );
+        let text = missing_refusal(&cfg, 1, &missing);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines[0],
+            "refused: /u — 12 tracked file(s) still missing locally. Restore the folder fully."
+        );
+        assert_eq!(lines[1], "  missing: d/10.txt");
+        assert_eq!(lines[10], "  missing: d/19.txt");
+        assert_eq!(lines[11..], ["  ... 10 of 12 shown"]);
+
+        // Nothing is cut off up to ten paths.
+        let text = missing_refusal(&cfg, 1, &missing[..10]);
+        assert_eq!(text.lines().count(), 11, "{text}");
+    }
+
+    #[test]
+    fn status_offers_from_box_only_where_it_works() {
+        let cfg = both_directions();
+        assert_eq!(
+            resume_commands(&cfg, 0),
+            "boxyncd resume   (or: boxyncd resume --from-box)"
+        );
+        assert_eq!(resume_commands(&cfg, 1), "boxyncd resume");
+        // Suspended, but no longer in the config.
+        assert_eq!(resume_commands(&cfg, 0), resume_commands(&cfg, 7));
     }
 
     #[tokio::test]
