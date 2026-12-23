@@ -1809,9 +1809,11 @@ impl SyncEngine {
     /// local path, so the root may have been unmounted in between: a Box
     /// delete needs the gate to pass once more.
     ///
-    /// The rest holds for an upload-only root only. The tracked Box IDs date
-    /// from the last sync. When a tracked folder was moved to another place on
-    /// Box, a file added there would be trashed as "new on Box", so Box has to
+    /// The tracked Box IDs date from the last sync, and a tracked folder may
+    /// have been moved to another place on Box since. A local file sent or
+    /// recorded there would leave the root, and the next full pass of a two-way
+    /// root would delete it locally as "deleted on Box". An upload-only root
+    /// would also trash a file added there as "new on Box". So Box has to
     /// confirm the place first. Without that nothing changes and the next full
     /// pass, which lists the real tree, decides.
     async fn event_action_allowed(
@@ -1838,10 +1840,20 @@ impl SyncEngine {
                 return Ok(false);
             }
         }
-        if !self.config.sync[root_index as usize].is_upload_only() {
-            return Ok(true);
-        }
+        let upload_only = self.config.sync[root_index as usize].is_upload_only();
         let in_place = match action {
+            // Tracks the item in the folder the DB names, or sends it there.
+            SyncAction::Upload { relative_path, .. }
+            | SyncAction::CreateRemoteDir { relative_path, .. } => {
+                self.receivers_in_root(root_index, relative_path).await
+            }
+            SyncAction::RecordSynced { relative_path }
+            | SyncAction::Conflict { relative_path, .. }
+                if !upload_only =>
+            {
+                self.receivers_in_root(root_index, relative_path).await
+            }
+            _ if !upload_only => return Ok(true),
             SyncAction::DeleteRemote {
                 relative_path,
                 box_id,
@@ -1867,10 +1879,6 @@ impl SyncEngine {
                     .map(|place| place == BoxItemPlace::AsTracked),
                 None => Ok(true),
             },
-            SyncAction::Upload { relative_path, .. }
-            | SyncAction::CreateRemoteDir { relative_path, .. } => {
-                self.receivers_in_root(root_index, relative_path).await
-            }
             SyncAction::Download { .. }
             | SyncAction::DeleteLocal { .. }
             | SyncAction::CreateLocalDir { .. }
@@ -5553,6 +5561,84 @@ mod guard_tests {
         assert!(file.is_file());
         assert_eq!(f.tracked().await, ["d", "d/t.txt"]);
         assert_eq!(f.writes(), Vec::<String>::new());
+    }
+
+    /// "d" was moved out of the root on Box while "d/t.txt" cannot be read.
+    /// The row of "d" stays, so new files in it wait: sent to the tracked
+    /// folder they would leave the root, and the next pass would delete them
+    /// locally.
+    #[tokio::test]
+    async fn new_files_wait_while_their_folder_cannot_be_dropped() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = MovedFixture::new(false, "123").await;
+        f.delete_locally("keep.txt");
+        let d = f.root.path().join("d");
+        std::fs::create_dir(d.join("sub")).unwrap();
+        for new in ["new.txt", "sub/new.txt"] {
+            std::fs::write(d.join(new), b"new").unwrap();
+        }
+        if !make_unreadable(&d.join("t.txt")) {
+            return;
+        }
+        f.place("fd", OUTSIDE);
+        for pass in 1..=2 {
+            f.full_pass(&[("123", vec![])]).await;
+            assert_eq!(f.writes(), Vec::<String>::new(), "pass {pass}");
+            assert_eq!(f.tracked().await, ["d", "d/t.txt"], "pass {pass}");
+            for kept in ["t.txt", "new.txt", "sub/new.txt"] {
+                assert!(d.join(kept).is_file(), "{kept}, pass {pass}");
+            }
+        }
+
+        let readable = std::fs::Permissions::from_mode(0o644);
+        std::fs::set_permissions(d.join("t.txt"), readable).unwrap();
+        f.full_pass(&[("123", vec![])]).await;
+        let mut uploads = f.writes();
+        uploads.retain(|w| w.starts_with("upload"));
+        assert_eq!(
+            uploads,
+            ["upload new.txt to new-d", "upload new.txt to new-sub"]
+        );
+        assert!(!d.join("t.txt").exists());
+        assert!(d.join("new.txt").is_file() && d.join("sub/new.txt").is_file());
+    }
+
+    /// The same folder with a change reported by the local watcher. The full
+    /// pass handles it, whatever the moved folder holds under that name.
+    #[tokio::test]
+    async fn new_file_event_leaves_a_folder_moved_out_of_a_two_way_root() {
+        let new_file = |sha1: &str| {
+            let item = serde_json::json!({
+                "type": "file", "id": "n", "name": "new.txt", "size": 3, "sha1": sha1
+            });
+            serde_json::from_value(item).unwrap()
+        };
+        for moved in [true, false] {
+            let f = MovedFixture::new(false, "123").await;
+            let new = f.root.path().join("d/new.txt");
+            std::fs::write(&new, b"new").unwrap();
+            let same = crate::util::hash::compute_sha1(&new).await.unwrap();
+            f.place("fd", if moved { OUTSIDE } else { IN_ROOT });
+            if !moved {
+                f.box_lists(vec![("fd", vec![])]);
+                f.local_change("d/new.txt").await;
+                assert_eq!(f.writes(), ["upload new.txt to fd"]);
+                continue;
+            }
+            f.place_as("n", "new.txt", IN_MOVED_D);
+            *f.engine.client.test_content.lock().unwrap() =
+                Some(Box::new(|_| b"from box".to_vec()));
+            for listed in [vec![], vec![new_file(&same)], vec![new_file("other")]] {
+                f.box_lists(vec![("fd", listed.clone())]);
+                f.local_change("d/new.txt").await;
+                assert_eq!(f.writes(), Vec::<String>::new(), "{listed:?}");
+                assert_eq!(f.tracked().await, ["d", "d/t.txt"], "{listed:?}");
+                assert_eq!(names_in(&f.root.path().join("d")), ["new.txt", "t.txt"]);
+            }
+            std::fs::create_dir(f.root.path().join("d/sub")).unwrap();
+            f.local_change("d/sub").await;
+            assert_eq!(f.writes(), Vec::<String>::new());
+        }
     }
 
     /// The folder is there, but holds nothing the walk takes.

@@ -245,6 +245,10 @@ pub fn overlap_conflicts(roots: &[(usize, bool, Vec<String>)]) -> Vec<(usize, us
 /// Drop the actions that treat an unreadable local path as absent: everything
 /// that deletes or overwrites on either side, and the removal of a DB entry,
 /// at such a path, at anything below it and at the folders above it.
+///
+/// A folder whose local delete is dropped keeps its DB row, and with it the ID
+/// of a Box folder that is no longer in the root. New items below it wait too:
+/// they would go into that Box folder.
 pub fn keep_unreadable(
     actions: Vec<SyncAction>,
     unreadable: &HashSet<String>,
@@ -254,6 +258,16 @@ pub fn keep_unreadable(
         return actions;
     }
     let affected = |path: &str| touches_unreadable(path, unreadable);
+    let kept: HashSet<String> = actions
+        .iter()
+        .filter_map(|action| match action {
+            SyncAction::DeleteLocal { relative_path } if affected(relative_path) => {
+                Some(relative_path.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    let kept: HashSet<&str> = kept.iter().map(String::as_str).collect();
     actions
         .into_iter()
         // No catch-all arm: a new action must be decided here.
@@ -268,9 +282,19 @@ pub fn keep_unreadable(
             SyncAction::RemoveDbEntry { entry_id } => !db_entries
                 .iter()
                 .any(|e| e.id == *entry_id && affected(&e.relative_path)),
-            SyncAction::Upload { .. }
-            | SyncAction::CreateRemoteDir { .. }
-            | SyncAction::RecordSynced { .. } => true,
+            SyncAction::Upload { relative_path, .. }
+            | SyncAction::CreateRemoteDir { relative_path, .. } => {
+                let waits = in_folder_of(relative_path, &kept);
+                if waits {
+                    tracing::warn!(
+                        path = %relative_path,
+                        "not sent to Box yet: its folder is gone from its place there, \
+                         and a local path in the folder cannot be read"
+                    );
+                }
+                !waits
+            }
+            SyncAction::RecordSynced { .. } => true,
         })
         .collect()
 }
