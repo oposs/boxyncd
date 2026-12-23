@@ -105,21 +105,22 @@ No local file, folder or time stamp is changed or deleted because of Box.
 The only files written into the folder are the filter file, its report and `00-BOXYNCD-ALERT.txt`.
 
 A file edited or deleted on Box is uploaded again.
-A file or folder that exists only on Box is moved to the Box trash, also on the first sync.
+A file or folder inside the rules that exists only on Box is moved to the Box trash, also on the first sync.
 A file that differs gets a new version with the local content.
 A file or folder deleted locally is deleted on Box.
-A rename or move on Box is undone by moving the new name to the trash and uploading the old one again.
-Web links are moved to the Box trash.
-A Box item at the path of a local symbolic link is moved to the Box trash.
+After a rename or move on Box, the old path is uploaded again and the item under the new name is moved to the Box trash.
+That item stays when it was moved out of the folder of the root, or, without a `filter_file`, renamed to a name outside the rules.
+Web links inside the rules are moved to the Box trash.
+A Box item inside the rules at the path of a local symbolic link is moved to the Box trash.
 
 Changes to files in synced folders are handled when Box reports them.
 New folders, renames, moves, web links and items outside the rules wait for the next full sync.
 
 With a `filter_file`, every Box item that the `rules` and the filter file leave out is moved to the Box trash, even when it exists locally; a folder left out as a whole goes in one step.
-`00-BOXYNCD-ALERT.txt` stays.
+Items at the paths of the filter file and its report, and files named `00-BOXYNCD-ALERT.txt`, stay, except inside a folder that is moved to the trash as a whole.
 Without a `filter_file`, Box items outside the `rules` stay, as does a folder that holds nothing but such items.
 Web links inside the rules are still moved to the trash.
-A pattern that matches at any depth, such as `INC DAK`, keeps unrelated Box folders as empty folders; `INC /DAK` does not.
+With a `filter_file`, a pattern that matches at any depth, such as `INC DAK`, keeps unrelated Box folders as empty folders; `INC /DAK` does not.
 A folder that exists only on Box and holds only items outside the rules is moved to the trash one full sync after its content, and `dry-run` does not list the folder itself.
 
 **Without a `filter_file` no confirmation is asked for.**
@@ -136,6 +137,7 @@ A local path that cannot be read keeps its copy on Box, and a warning is logged.
 
 A root does not sync while its Box folder is the same as, contains or lies inside the Box folder of another root, also of a root that syncs both ways.
 Each full sync checks this, so a folder moved on Box is noticed at the next full sync.
+`dry-run` reports `FAIL` for such a root.
 A root also waits while Box cannot tell where one of the folders is.
 Roots that sync both ways are not affected.
 

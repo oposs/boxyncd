@@ -41,8 +41,9 @@ local_path = "/home/user/BoxSync"
 box_folder_id = "0"
 # "both" (default) copies changes in both directions. "upload" makes the local
 # folder the master: nothing on Box changes local files, and changes made on
-# Box are undone. Items that exist only on Box are moved to the Box trash, and
-# with a filter_file also the Box items that the rules leave out. Run
+# Box are undone. Items inside the rules that exist only on Box are moved to
+# the Box trash, and with a filter_file also the Box items that the rules
+# leave out. Run
 # `boxyncd dry-run` before the first start. It cannot be combined with
 # remote_trash_path.
 # direction = "upload"

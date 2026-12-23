@@ -180,6 +180,7 @@ When the administrator has set `direction = "upload"` for the folder, the local 
 
 - Every Box file and folder that the rules leave out is moved to the Box trash, even when the same file is in the local folder. The local file is not touched.
 - A file or folder that exists only on Box is moved to the Box trash, whatever the rules say about it.
+- Box items at the paths of the filter file and its report, and files named `00-BOXYNCD-ALERT.txt`, stay, except inside a folder that is moved to the trash as a whole.
 - This starts when the new rules are confirmed. While a changed file waits for confirmation, the last confirmed rules stay in use.
 - With a rule such as `INC DAK`, which matches at any depth, unrelated Box folders stay as empty folders. `INC /DAK` selects only the `DAK` at the top and avoids that.
 

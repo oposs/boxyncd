@@ -135,11 +135,11 @@ filter_file = "boxyncd-filter.txt"   # optional
 |--------|-------------------|
 | A file is edited | Uploads the local file as a new version |
 | A file or folder is deleted | Uploads or creates it again |
-| A file or folder is added | Moves it to the Box trash |
-| A file or folder is renamed or moved | Moves the item under the new name to the Box trash and uploads the old one again, which costs a full upload |
-| A web link is added | Moves it to the Box trash |
+| A file or folder is added | Moves it to the Box trash. Without a `filter_file`, an item outside the rules stays |
+| A file or folder is renamed or moved | Uploads the old one again, which costs a full upload, and moves the item under the new name to the Box trash. That item stays when it was moved out of the folder of the root, or, without a `filter_file`, renamed to a name outside the rules |
+| A web link is added | Moves it to the Box trash. Without a `filter_file`, a web link outside the rules stays |
 
-The same applies on the first sync: a file that exists only on Box goes to the Box trash, and a file that differs gets the local content. A file or folder deleted locally is deleted on Box. Where one side has a file and the other a folder of the same name, boxyncd moves the Box item to the trash and uploads the local one in the next pass. Symbolic links are not synced, so a Box item at the path of a local symbolic link goes to the Box trash.
+The same applies on the first sync: a file inside the rules that exists only on Box goes to the Box trash, and a file that differs gets the local content. A file or folder deleted locally is deleted on Box. Where one side has a file and the other a folder of the same name, boxyncd moves the Box item to the trash and uploads the local one in the next pass. Symbolic links are not synced, so a Box item inside the rules at the path of a local symbolic link goes to the Box trash.
 
 #### When it happens
 
@@ -151,11 +151,11 @@ Give the Box users the Viewer role on the folder. They can then read the files b
 
 #### Paths the rules leave out
 
-With a `filter_file`, boxyncd moves every Box item that the rules (`config.toml` and filter file) leave out to the Box trash, even when the same file exists locally. A folder that is left out as a whole goes in one step, with its content. `00-BOXYNCD-ALERT.txt` stays. The report shows the amount before the rules are confirmed.
+With a `filter_file`, boxyncd moves every Box item that the rules (`config.toml` and filter file) leave out to the Box trash, even when the same file exists locally. A folder that is left out as a whole goes in one step, with its content. Box items at the paths of the filter file and its report, and files named `00-BOXYNCD-ALERT.txt`, stay, except inside a folder that goes as a whole. The report shows the amount before the rules are confirmed.
 
 Without a `filter_file`, Box items outside the `config.toml` rules stay as they are. A folder that exists only on Box and holds nothing but such items stays too. Web links inside the rules still go to the Box trash.
 
-A pattern without `/` matches at any depth. With `EXC **` and `INC DAK`, boxyncd has to look into every folder for a `DAK`, so unrelated Box folders stay on Box as empty folders while their files go to the trash. `INC /DAK` selects only the `DAK` at the top, and the other folders go to the trash as a whole.
+With a `filter_file`, note that a pattern without `/` matches at any depth. With `EXC **` and `INC DAK`, boxyncd has to look into every folder for a `DAK`, so unrelated Box folders stay on Box as empty folders while their files go to the trash. `INC /DAK` selects only the `DAK` at the top, and the other folders go to the trash as a whole.
 
 A Box folder that exists only on Box and holds only items outside the rules goes to the trash one full sync after its content. `boxyncd dry-run` does not list that folder itself.
 

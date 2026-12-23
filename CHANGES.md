@@ -4,7 +4,7 @@
 
 ### New
 
-- A `[[sync]]` root can set `direction = "upload"`: the local folder is the master, and boxyncd never changes or deletes a local file because of Box. Changes made on Box are undone: an edited or deleted file is uploaded again, and anything that exists only on Box is moved to the Box trash, also on the first sync. Such a root does not sync while its Box folder is the same as, contains or lies inside the Box folder of another root.
+- A `[[sync]]` root can set `direction = "upload"`: the local folder is the master, and boxyncd never changes or deletes a local file because of Box. Changes made on Box are undone: an edited or deleted file is uploaded again, and anything inside the rules that exists only on Box is moved to the Box trash, also on the first sync. Such a root does not sync while its Box folder is the same as, contains or lies inside the Box folder of another root.
 - An upload-only root with a `filter_file` also moves the Box items that the rules leave out to the Box trash. It syncs nothing until the key from the report is added as the `CNF` line, and a change of `direction`, `box_folder_id` or the `config.toml` rules needs a new key.
 
 ### Changed
