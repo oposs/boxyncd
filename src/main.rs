@@ -458,6 +458,14 @@ async fn main() -> Result<()> {
                                     "local change detected"
                                 );
                                 pending.local.insert((change.root_index, relative_path));
+                                // The folder may hold its first content now.
+                                if engine.filter_file_is_held(change.root_index as i64) {
+                                    mark_filter_roots(
+                                        &mut filter_sched,
+                                        &cfg,
+                                        &[change.root_index],
+                                    );
+                                }
                             }
                             LocalChangeKind::FilterFile => {
                                 tracing::debug!(

@@ -177,6 +177,7 @@ If Box cannot be reached, the report has no key. A `CNF` line that is in the fil
 A folder counts as empty when nothing in it matches the rules.
 
 - A root that has never synced anything waits. Each pass logs `not syncing: waiting for the local folder` with the reason `local folder of an upload-only root is empty or missing`, and nothing changes on Box. boxyncd does not create the folder.
+- With a `filter_file`, boxyncd writes the missing filter file only once the folder holds something other than its own files. Until then the log shows `not writing the filter file`.
 - A root that has synced before is suspended. `boxyncd resume` works only when every tracked file and folder is back. If files were deleted on purpose, `boxyncd resume --accept-missing <path>` releases the root and deletes them on Box, see [Recovering a Suspended Sync Folder](usage.md#recovering-a-suspended-sync-folder). `boxyncd resume --from-box` is refused.
 
 **Warning:** boxyncd checks only the folder of the root as a whole. If a file system mounted *below* `local_path` is not mounted, its files look deleted and go to the Box trash. Use one root per file system. The same holds for `boxyncd resume --accept-missing`: check that every file system is mounted before you run it.

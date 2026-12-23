@@ -126,13 +126,18 @@ impl SyncEngine {
         }
         let path = root.local_path.join(&filter_rel);
         if tokio::fs::symlink_metadata(&path).await.is_ok() {
+            self.release_filter_file(root_index);
             return Ok(());
         }
         // A root that tracks files but holds nothing except control files
         // looks like a mount point whose file system is not mounted. Writing
         // there would make the later mount fail, and a folder made for the
         // filter file must not look like content to the vanished-root guard.
-        if state::count_for_root(&self.pool, root_index).await? > 0
+        // An upload-only root syncs nothing while it is empty, so for it the
+        // same holds while it tracks nothing. A new two-way root may well be
+        // empty and needs the template to start.
+        let tracks_files = state::count_for_root(&self.pool, root_index).await? > 0;
+        if (tracks_files || root.is_upload_only())
             && !holds_more_than_control_files(
                 &root.local_path,
                 &PathFilter::new(root, Side::Local),
@@ -146,19 +151,20 @@ impl SyncEngine {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(root_index)
             {
+                let reason = if tracks_files {
+                    "the sync folder is empty although boxyncd tracks files in it"
+                } else {
+                    "the folder of this upload-only root is still empty"
+                };
                 tracing::warn!(
                     root = %root.local_path.display(),
                     path = %path.display(),
-                    "not writing the filter file: the sync folder is empty although boxyncd \
-                     tracks files in it (file system not mounted?)"
+                    "not writing the filter file: {reason} (file system not mounted?)"
                 );
             }
             return Ok(());
         }
-        self.held_filter_files
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&root_index);
+        self.release_filter_file(root_index);
 
         let mut dir = root.local_path.clone();
         let mut parts: Vec<&str> = filter_rel.split('/').collect();
@@ -210,6 +216,22 @@ impl SyncEngine {
         Ok(())
     }
 
+    fn release_filter_file(&self, root_index: i64) {
+        self.held_filter_files
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&root_index);
+    }
+
+    /// Whether the missing filter file of a root is not written because the
+    /// folder holds no content yet.
+    pub fn filter_file_is_held(&self, root_index: i64) -> bool {
+        self.held_filter_files
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&root_index)
+    }
+
     /// Read a root's filter file, confirm its rules when the CNF line counts,
     /// and write the report next to it. Does nothing when the last report is
     /// still current, see `report_is_current`.
@@ -233,11 +255,7 @@ impl SyncEngine {
             // ensure_filter_file already said why it is missing.
             Err(e)
                 if e.kind() == std::io::ErrorKind::NotFound
-                    && self
-                        .held_filter_files
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .contains(&root_index) =>
+                    && self.filter_file_is_held(root_index) =>
             {
                 return Ok(inactive);
             }
@@ -772,6 +790,61 @@ mod tests {
         );
     }
 
+    /// An empty folder of an upload-only root that tracks nothing may be a
+    /// mount point whose file system is not mounted.
+    #[tokio::test]
+    async fn upload_root_gets_its_template_with_the_first_content() {
+        let mut f = Fixture::new("conf/filter.txt").await;
+        f.set_direction(Direction::Upload);
+        let names = || {
+            let entries = std::fs::read_dir(f.root.path()).unwrap();
+            let mut names: Vec<_> = entries.map(|e| e.unwrap().file_name()).collect();
+            names.sort();
+            names
+        };
+        assert!(!f.engine.filter_file_is_held(0));
+        f.engine.prepare_filters().await.unwrap();
+        assert!(!f.process().await);
+        assert!(names().is_empty(), "{:?}", names());
+        assert!(f.engine.filter_file_is_held(0));
+
+        // boxyncd's own files are no content.
+        f.write("00-BOXYNCD-ALERT.txt", "alert");
+        std::fs::create_dir(f.path("conf")).unwrap();
+        f.write("conf/filter-report.txt", "report");
+        assert!(!f.process().await);
+        assert!(!f.path("conf/filter.txt").exists());
+
+        f.write("a.txt", "a");
+        assert!(!f.process().await);
+        assert!(!f.engine.filter_file_is_held(0));
+        assert!(parse_filter(&f.read("conf/filter.txt")).upload_header);
+        assert!(
+            f.read("conf/filter-report.txt")
+                .starts_with("STATUS: NOT ACTIVE")
+        );
+    }
+
+    /// Once somebody wrote the filter file, nothing waits for content.
+    #[tokio::test]
+    async fn filter_file_written_by_hand_is_no_longer_held() {
+        let mut f = Fixture::new(FILTER).await;
+        f.set_direction(Direction::Upload);
+        f.engine.prepare_filters().await.unwrap();
+        assert!(f.engine.filter_file_is_held(0));
+        f.write(FILTER, "INC *\n");
+        assert!(!f.process().await);
+        assert!(!f.engine.filter_file_is_held(0));
+    }
+
+    #[tokio::test]
+    async fn two_way_root_gets_its_template_in_an_empty_folder() {
+        let f = Fixture::new(FILTER).await;
+        f.engine.prepare_filters().await.unwrap();
+        assert!(!f.engine.filter_file_is_held(0));
+        assert!(parse_filter(&f.read(FILTER)).two_way_header);
+    }
+
     #[tokio::test]
     async fn missing_root_folder_is_not_created() {
         let f = Fixture::new(FILTER).await;
@@ -1130,6 +1203,8 @@ mod tests {
             let hint = "The comments at the top of the filter file";
             let mut f = Fixture::new(FILTER).await;
             f.box_has(&[("1", &[])]);
+            // An upload-only root gets no filter file while it is empty.
+            f.write("a.txt", "a");
             f.set_direction(from);
             assert!(!f.process().await);
             assert!(!f.report().contains(hint), "{}", f.report());
