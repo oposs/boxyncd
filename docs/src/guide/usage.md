@@ -104,7 +104,8 @@ boxyncd resume --from-box   # re-download everything from Box instead
 
 `boxyncd resume` is for when you've put every tracked file back locally
 (e.g. restored from a backup or trash). It's refused if any tracked file is
-still missing.
+still missing. For an upload-only root the refusal lists the first ten missing
+paths and the total.
 
 An [upload-only root](configuration.md#upload-only-roots) knows only `boxyncd resume`; `resume --from-box` is refused, because such a root never takes files from Box. A new upload-only root whose folder is empty or missing is not suspended: it waits.
 
@@ -180,8 +181,8 @@ When the administrator has set `direction = "upload"` for the folder, the local 
 
 - Every Box file and folder that the rules leave out is moved to the Box trash, even when the same file is in the local folder. The local file is not touched.
 - A file or folder that exists only on Box is moved to the Box trash, whatever the rules say about it.
-- Box items at the paths of the filter file and its report, and files named `00-BOXYNCD-ALERT.txt`, stay, except inside a folder that is moved to the trash as a whole.
 - This starts when the new rules are confirmed. While a changed file waits for confirmation, the last confirmed rules stay in use.
+- Box items at the paths of the filter file and its report, and files named `00-BOXYNCD-ALERT.txt`, stay, except inside a folder that is moved to the trash as a whole.
 - With a rule such as `INC DAK`, which matches at any depth, unrelated Box folders stay as empty folders. `INC /DAK` selects only the `DAK` at the top and avoids that.
 
 The report of such a folder shows under `Files on Box that are missing here or that the rules leave out:` how many files and bytes `Will be moved to the Box trash`, in total and per top-level folder. Check these numbers before you add the `CNF` line. It shows no downloads and no deletions on this computer.

@@ -34,6 +34,10 @@ A folder counts as empty when nothing in it matches the rules.
 A suspended root sends no deletions to Box.
 The alert goes to the log, to `boxyncd status` and to `00-BOXYNCD-ALERT.txt` in the Box folder, until **boxyncd resume** releases the root.
 
+A local folder that is missing at start does not stop the other roots.
+Its local changes are watched from the first full sync that finds the folder with content.
+When a file system is mounted over an existing empty folder after the start, its local changes wait for full syncs until **boxyncd** is restarted.
+
 # COMMANDS
 
 - `auth`: Open the browser for the Box.com OAuth login and store the tokens.
@@ -41,7 +45,7 @@ The alert goes to the log, to `boxyncd status` and to `00-BOXYNCD-ALERT.txt` in 
 - `status`: Print the tracked files, the sync roots, their state, errors and the last sync times. A root with a `filter_file` shows `filter: ACTIVE (key …, confirmed …)` or `filter: WAITING for confirmation in <path>`.
 - `sync-now`: Process the filter files, run one full sync of every root and exit.
 - `dry-run`: Check the config, the tokens, the connection to Box and the access to each Box folder, and list the actions a sync would take, without changing anything. Each `del-remote` line names the path of the item. A root that waits for a confirmation of its filter file lists no actions.
-- `resume [--from-box] [target]`: Resume a suspended root, selected by local path or index; without *target*, every suspended root. Without `--from-box` every tracked file must be back locally. With `--from-box` missing files are downloaded again; this is refused while a present file has local edits, and always for an upload-only root.
+- `resume [--from-box] [target]`: Resume a suspended root, selected by local path or index; without *target*, every suspended root. Without `--from-box` every tracked file must be back locally. With `--from-box` missing files are downloaded again; this is refused while a present file has local edits, and always for an upload-only root. A refusal for missing files in an upload-only root lists the first ten missing paths and the total.
 - `service install`: Write a systemd user unit to `~/.config/systemd/user/boxyncd.service` (an SMF manifest on illumos), enable it and start it. The unit carries one `RequiresMountsFor=` line per `local_path`.
 - `service uninstall`: Stop and remove the service.
 - `service status`: Show the state of the service.
@@ -90,6 +94,7 @@ Each `[[sync]]` block is one sync root.
 - `remote_trash_days`: Days a file stays in `remote_trash_path`. Default 30.
 
 A root with `direction = "upload"` does not accept `remote_trash_path`.
+Its `local_path` must not be the same as, contain or lie inside the `local_path` of a root that syncs both ways; symbolic links are resolved.
 
 The lines of `rules` are read from top to bottom; the last line that matches a path decides whether it syncs.
 A path no line matches does not sync.
@@ -115,6 +120,8 @@ A Box item inside the rules at the path of a local symbolic link is moved to the
 
 Changes to files in synced folders are handled when Box reports them.
 New folders, renames, moves, web links and items outside the rules wait for the next full sync.
+A change to an item that was moved on Box, or to the content of a folder that was moved out of the folder of the root, also waits for it.
+The same holds while Box does not tell where the item is.
 
 With a `filter_file`, every Box item that the `rules` and the filter file leave out is moved to the Box trash, even when it exists locally; a folder left out as a whole goes in one step.
 Items at the paths of the filter file and its report, and files named `00-BOXYNCD-ALERT.txt`, stay, except inside a folder that is moved to the trash as a whole.
@@ -132,6 +139,11 @@ A change of `direction`, `box_folder_id` or the `rules` of the root needs a new 
 A local folder that is empty or missing suspends a root that has synced before.
 A root that has never synced waits, logs an error and changes nothing on Box.
 `dry-run` reports `FAIL` for a missing folder; for an empty one it reports `FAIL` in the preview, or `SUSPENDED` once the root is suspended.
+
+An unmounted file system below `local_path` is not detected: its files count as deleted and are moved to the Box trash.
+Each file system needs its own root.
+
+A former `remote_trash_path` inside `local_path` is an ordinary folder in an upload-only root, and its files are uploaded unless the folder is moved away or an `EXC` line leaves it out.
 
 A local path that cannot be read keeps its copy on Box, and a warning is logged.
 

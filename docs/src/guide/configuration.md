@@ -127,6 +127,10 @@ filter_file = "boxyncd-filter.txt"   # optional
 
 `direction` takes `"both"` or `"upload"`. boxyncd refuses a config with another value, and a root that sets `direction = "upload"` together with `remote_trash_path`.
 
+It also refuses a config in which the `local_path` of an upload-only root is the same as, contains, or lies inside the `local_path` of a root that syncs both ways, because that root would write Box changes into the upload-only folder. Symbolic links are resolved for this check. The message names both paths.
+
+If the root had a `remote_trash_path` inside `local_path` before, that folder is no longer left out, and the old files in it are uploaded to Box. Move the folder away, or add an `EXC` line for it.
+
 **Warning:** boxyncd moves items on Box to the Box trash. Check `local_path` and `box_folder_id` before the first start.
 
 #### What happens to changes made on Box
@@ -145,6 +149,7 @@ The same applies on the first sync: a file inside the rules that exists only on 
 
 - An edited, deleted or added file in a folder that boxyncd already syncs is handled when Box reports the change.
 - A new folder on Box, everything in it, renames, moves, web links and items outside the rules wait for the next full sync (`general.full_sync_interval_secs`, default one day).
+- A change to an item that was moved on Box, or to the content of a folder that was moved out of the folder of the root, also waits for the next full sync. The same holds while Box does not tell where the item is.
 - `boxyncd sync-now` runs a full sync at once.
 
 Give the Box users the Viewer role on the folder. They can then read the files but not change them, which avoids the uploads that undo their changes.
@@ -173,6 +178,15 @@ A folder counts as empty when nothing in it matches the rules.
 
 - A root that has never synced anything waits. Each pass logs `not syncing: waiting for the local folder` with the reason `local folder of an upload-only root is empty or missing`, and nothing changes on Box. boxyncd does not create the folder.
 - A root that has synced before is suspended. `boxyncd resume` works only when every tracked file and folder is back. `boxyncd resume --from-box` is refused.
+
+**Warning:** boxyncd checks only the folder of the root as a whole. If a file system mounted *below* `local_path` is not mounted, its files look deleted and go to the Box trash. Use one root per file system.
+
+If you mount a share after boxyncd has started, restart boxyncd. Without a restart:
+
+- If the folder was missing at start, the log shows `local folder is missing`. The next full sync that finds the folder with content syncs it (a suspended root only after `boxyncd resume`), and local changes are seen from then on.
+- If the folder was there as an empty mount point, local changes are seen only by full syncs.
+
+This applies to roots that sync both ways too.
 
 `boxyncd dry-run` shows `FAIL` for a missing folder, and for an empty one `FAIL` in the sync preview, or `SUSPENDED` once the root is suspended. A root that still waits for its filter confirmation is not checked for an empty folder.
 

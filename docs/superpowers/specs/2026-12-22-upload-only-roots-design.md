@@ -213,6 +213,16 @@ files (filter file template, filter report, local alert file).
   (logged at info) or without a usable answer (logged at warn) nothing changes
   on Box and the DB row stays; the next full pass lists the real tree and
   drops or renews the row. Two-way roots are not checked.
+- **Missing folder at start (ruling R21).** A root folder that is missing when
+  the watchers start is logged as an error and left unwatched; the other roots
+  go on. It is watched after the full sync that finds it with content.
+- **Overlapping local folders (ruling R22).** A config is refused when the
+  `local_path` of an upload-only root is the same as, contains or lies inside
+  the one of a two-way root, which would write Box changes into it. Paths are
+  compared by component, with symbolic links resolved.
+- **Refused resume (ruling R23).** For an upload-only root the refusal names
+  the first ten missing tracked paths and the total. There is no option that
+  accepts missing files as deleted.
 - **Config rules need confirmation.** For an upload-only root with a filter
   file, the confirmation key covers the root's `direction`, its
   `box_folder_id` and its `config.toml` rules as well as the filter-file
