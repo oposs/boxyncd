@@ -5820,6 +5820,35 @@ mod guard_tests {
         assert!(fresh.path().join("share/boxyncd-filter.txt").is_file());
     }
 
+    /// A dry-run on a new installation: there is no database file yet.
+    #[tokio::test]
+    async fn dry_run_without_a_database_lists_box_deletes() {
+        let root = tempfile::tempdir().unwrap();
+        let tokens = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.txt"), b"a").unwrap();
+        let pool = crate::db::memory_db().await.unwrap();
+        let engine = upload_engine(root.path(), tokens.path(), pool.clone());
+        *engine.client.test_folders.lock().unwrap() =
+            Some([("123".into(), vec![box_item("file", "box-only.txt")])].into());
+
+        let plan = engine.dry_run().await.remove(0).1.unwrap();
+        assert!(
+            plan.iter().any(|a| matches!(a,
+                super::SyncAction::DeleteRemote { relative_path, .. }
+                    if relative_path == "box-only.txt")),
+            "{plan:?}"
+        );
+
+        assert!(state::get_all_for_root(&pool, 0).await.unwrap().is_empty());
+        assert!(state::get_filter_state(&pool, 0).await.unwrap().is_none());
+        assert!(!state::is_suspended(&pool, 0).await.unwrap());
+        // The data lives as long as the one connection.
+        let options = pool.options();
+        assert_eq!(options.get_max_connections(), 1);
+        assert_eq!(options.get_idle_timeout(), None);
+        assert_eq!(options.get_max_lifetime(), None);
+    }
+
     #[tokio::test]
     async fn waiting_root_syncs_nothing() {
         let root = tempfile::tempdir().unwrap();

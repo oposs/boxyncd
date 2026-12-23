@@ -905,8 +905,7 @@ async fn run_dry_run(cfg: &config::Config) -> i32 {
         }
     };
 
-    // Suspended roots come from the real on-disk DB only (ro_pool); pool_for_engine
-    // may be a fresh in-memory pool with no migrations, so it must never be queried here.
+    // Suspended roots come from the real on-disk DB; without one there are none.
     let suspended = if let Some(ref p) = ro_pool {
         sync::state::list_suspended(p).await.unwrap_or_default()
     } else {
@@ -918,9 +917,7 @@ async fn run_dry_run(cfg: &config::Config) -> i32 {
     let pool_for_engine = if let Some(ref p) = ro_pool {
         p.clone()
     } else {
-        sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
+        db::memory_db()
             .await
             .expect("failed to create in-memory SQLite pool")
     };
