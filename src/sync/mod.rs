@@ -176,7 +176,8 @@ impl SyncEngine {
                 );
 
                 // 4. Reconcile (no execution)
-                let actions = reconciler::reconcile(&local_tree, &remote_tree, &db_entries);
+                let actions =
+                    reconciler::reconcile(&local_tree, &remote_tree, &db_entries, root.direction());
                 Ok(actions)
             }
             .await;
@@ -310,7 +311,8 @@ impl SyncEngine {
         tracing::debug!(count = local_tree.len(), "local entries found");
 
         // 4. Reconcile
-        let actions = reconciler::reconcile(&local_tree, &remote_tree, &db_entries);
+        let actions =
+            reconciler::reconcile(&local_tree, &remote_tree, &db_entries, root.direction());
         let mut outcome = if actions.is_empty() {
             tracing::info!("everything in sync");
             SyncOutcome::default()
@@ -827,6 +829,7 @@ impl SyncEngine {
             }
 
             SyncAction::DeleteRemote {
+                relative_path,
                 box_id,
                 etag,
                 is_dir,
@@ -834,7 +837,7 @@ impl SyncEngine {
                 if *is_dir {
                     return self.delete_remote_dir(root_index, box_id).await;
                 }
-                tracing::info!(box_id = %box_id, "deleting on Box");
+                tracing::info!(path = %relative_path, box_id = %box_id, "deleting on Box");
                 self.client.delete_file(box_id, etag.as_deref()).await?;
 
                 // Find and remove from DB by box_id
@@ -1415,6 +1418,7 @@ impl SyncEngine {
             local.as_ref(),
             remote.as_ref(),
             db_entry.as_ref(),
+            self.config.sync[root_index as usize].direction(),
         );
 
         let Some(action) = action else {
@@ -1509,6 +1513,7 @@ impl SyncEngine {
             local.as_ref(),
             remote.as_ref(),
             db_entry.as_ref(),
+            self.config.sync[root_index as usize].direction(),
         );
 
         let Some(action) = action else {
@@ -2267,8 +2272,9 @@ fn action_path(action: &SyncAction) -> Option<&str> {
         | SyncAction::CreateLocalDir { relative_path }
         | SyncAction::CreateRemoteDir { relative_path, .. }
         | SyncAction::Conflict { relative_path, .. }
+        | SyncAction::DeleteRemote { relative_path, .. }
         | SyncAction::RecordSynced { relative_path } => Some(relative_path),
-        SyncAction::DeleteRemote { .. } | SyncAction::RemoveDbEntry { .. } => None,
+        SyncAction::RemoveDbEntry { .. } => None,
     }
 }
 
@@ -3219,6 +3225,17 @@ mod guard_tests {
     }
 
     use super::{DeleteFailure, classify_delete_error};
+
+    #[test]
+    fn action_path_delete_remote() {
+        let action = super::SyncAction::DeleteRemote {
+            relative_path: "d/t.txt".into(),
+            box_id: "ft".into(),
+            etag: None,
+            is_dir: false,
+        };
+        assert_eq!(super::action_path(&action), Some("d/t.txt"));
+    }
 
     #[test]
     fn delete_errors_are_classified() {

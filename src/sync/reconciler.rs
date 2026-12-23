@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::state::SyncEntry;
+use crate::config::Direction;
 
 /// Name of the breadcrumb file boxyncd writes when a root is suspended.
 /// Treated as an implicit exclude so it never syncs and never counts as content.
@@ -92,6 +93,7 @@ pub enum SyncAction {
     DeleteLocal { relative_path: String },
     /// Delete a remote file/folder on Box.
     DeleteRemote {
+        relative_path: String,
         box_id: String,
         etag: Option<String>,
         is_dir: bool,
@@ -117,11 +119,13 @@ pub enum SyncAction {
 /// Run the three-way reconciliation algorithm.
 ///
 /// Compares the current local tree, current remote tree, and the DB baseline
-/// to produce a list of actions needed to bring both sides into sync.
+/// to produce a list of actions needed to bring both sides into sync, or, for
+/// an upload-only root, to make Box match the local tree.
 pub fn reconcile(
     local_tree: &[LocalEntry],
     remote_tree: &[RemoteEntry],
     db_entries: &[SyncEntry],
+    direction: Direction,
 ) -> Vec<SyncAction> {
     let local_map: BTreeMap<&str, &LocalEntry> = local_tree
         .iter()
@@ -162,6 +166,10 @@ pub fn reconcile(
     // Paths deleted on Box (their DeleteLocal is queued). Parents sort
     // before their children, so a folder is in here before its files.
     let mut deleted_on_box: HashSet<&str> = HashSet::new();
+    // Paths that are a folder on one side and a file on the other, with the
+    // Box item about to be deleted (upload-only). Nothing below them can go
+    // to Box in this pass: the folder is not there yet.
+    let mut mismatched: HashSet<&str> = HashSet::new();
 
     for path in sorted_paths {
         if is_alert_path(path) {
@@ -171,10 +179,17 @@ pub fn reconcile(
         let remote = remote_map.get(path).copied();
         let db = db_map.get(path).copied();
 
-        match reconcile_entry(path, local, remote, db) {
+        match reconcile_entry(path, local, remote, db, direction) {
+            // The next pass sees these as "local only" and sends them.
+            Some(SyncAction::Upload { .. } | SyncAction::CreateRemoteDir { .. })
+                if in_folder_of(path, &mismatched) => {}
             Some(a @ (SyncAction::DeleteLocal { .. } | SyncAction::DeleteRemote { .. })) => {
                 if matches!(a, SyncAction::DeleteLocal { .. }) {
                     deleted_on_box.insert(path);
+                } else if local.is_some() {
+                    // Box is only told to delete what also exists locally
+                    // when the two differ in type.
+                    mismatched.insert(path);
                 }
                 deletes.push((path, a));
             }
@@ -282,6 +297,20 @@ pub fn reconcile_entry(
     local: Option<&LocalEntry>,
     remote: Option<&RemoteEntry>,
     db: Option<&SyncEntry>,
+    direction: Direction,
+) -> Option<SyncAction> {
+    match direction {
+        Direction::Both => reconcile_entry_both(path, local, remote, db),
+        Direction::Upload => reconcile_entry_upload(path, local, remote, db),
+    }
+}
+
+/// The table of a two-way root: changes on either side go to the other.
+fn reconcile_entry_both(
+    path: &str,
+    local: Option<&LocalEntry>,
+    remote: Option<&RemoteEntry>,
+    db: Option<&SyncEntry>,
 ) -> Option<SyncAction> {
     match (local, remote, db) {
         // --- Exists in all three: check for changes ---
@@ -354,11 +383,7 @@ pub fn reconcile_entry(
                 })
             } else {
                 // Remote unchanged — propagate the delete.
-                Some(SyncAction::DeleteRemote {
-                    box_id: r.box_id.clone(),
-                    etag: r.etag.clone(),
-                    is_dir: r.is_dir,
-                })
+                Some(delete_remote(path, r))
             }
         }
 
@@ -386,6 +411,69 @@ pub fn reconcile_entry(
 
         // --- No info at all (shouldn't happen) ---
         (None, None, None) => None,
+    }
+}
+
+/// The table of an upload-only root: the local side is the master, so Box is
+/// made to match it and no action writes locally.
+fn reconcile_entry_upload(
+    path: &str,
+    local: Option<&LocalEntry>,
+    remote: Option<&RemoteEntry>,
+    db: Option<&SyncEntry>,
+) -> Option<SyncAction> {
+    let relative_path = || path.to_string();
+    let record = || SyncAction::RecordSynced {
+        relative_path: relative_path(),
+    };
+    match (local, remote) {
+        // A file cannot become a folder: the Box item goes first, and the
+        // next pass sends the local one.
+        (Some(l), Some(r)) if l.is_dir != r.is_dir => Some(delete_remote(path, r)),
+        (Some(l), Some(r)) => {
+            if l.is_dir {
+                return db.is_none().then(record);
+            }
+            if let Some(d) = db
+                && l.sha1 == d.local_sha1
+                && r.sha1 == d.remote_sha1
+            {
+                return None;
+            }
+            // Equal content is only recorded; uploading it would repeat on
+            // every pass.
+            if l.sha1 == r.sha1 {
+                return Some(record());
+            }
+            // The Box file's current id and etag, not the recorded ones: the
+            // upload sends If-Match.
+            Some(SyncAction::UploadVersion {
+                relative_path: relative_path(),
+                file_id: r.box_id.clone(),
+                etag: r.etag.clone(),
+            })
+        }
+        // New, or deleted on Box: send it (again).
+        (Some(l), None) if l.is_dir => Some(SyncAction::CreateRemoteDir {
+            relative_path: relative_path(),
+            parent_id: String::new(), // resolved by sync engine
+        }),
+        (Some(_), None) => Some(SyncAction::Upload {
+            relative_path: relative_path(),
+            parent_id: String::new(), // resolved by sync engine
+        }),
+        // New on Box, or deleted locally.
+        (None, Some(r)) => Some(delete_remote(path, r)),
+        (None, None) => db.map(|d| SyncAction::RemoveDbEntry { entry_id: d.id }),
+    }
+}
+
+fn delete_remote(path: &str, remote: &RemoteEntry) -> SyncAction {
+    SyncAction::DeleteRemote {
+        relative_path: path.to_string(),
+        box_id: remote.box_id.clone(),
+        etag: remote.etag.clone(),
+        is_dir: remote.is_dir,
     }
 }
 
@@ -495,7 +583,7 @@ mod tests {
         let remote = vec![remote_file("a.txt", "aaa", "f1")];
         let db = vec![db_entry("a.txt", "aaa", "aaa", "f1")];
 
-        let actions = reconcile(&local, &remote, &db);
+        let actions = reconcile(&local, &remote, &db, Direction::Both);
         assert!(actions.is_empty(), "expected no actions, got: {actions:?}");
     }
 
@@ -505,7 +593,7 @@ mod tests {
         let remote = vec![remote_file("a.txt", "aaa", "f1")];
         let db = vec![db_entry("a.txt", "aaa", "aaa", "f1")];
 
-        let actions = reconcile(&local, &remote, &db);
+        let actions = reconcile(&local, &remote, &db, Direction::Both);
         assert_eq!(actions.len(), 1);
         assert!(
             matches!(&actions[0], SyncAction::UploadVersion { relative_path, .. } if relative_path == "a.txt")
@@ -518,7 +606,7 @@ mod tests {
         let remote = vec![remote_file("a.txt", "ccc", "f1")];
         let db = vec![db_entry("a.txt", "aaa", "aaa", "f1")];
 
-        let actions = reconcile(&local, &remote, &db);
+        let actions = reconcile(&local, &remote, &db, Direction::Both);
         assert_eq!(actions.len(), 1);
         assert!(
             matches!(&actions[0], SyncAction::Download { relative_path, .. } if relative_path == "a.txt")
@@ -531,7 +619,7 @@ mod tests {
         let remote = vec![remote_file("a.txt", "ccc", "f1")];
         let db = vec![db_entry("a.txt", "aaa", "aaa", "f1")];
 
-        let actions = reconcile(&local, &remote, &db);
+        let actions = reconcile(&local, &remote, &db, Direction::Both);
         assert_eq!(actions.len(), 1);
         assert!(
             matches!(&actions[0], SyncAction::Conflict { relative_path, .. } if relative_path == "a.txt")
@@ -545,7 +633,7 @@ mod tests {
         let remote = vec![remote_file("a.txt", "bbb", "f1")];
         let db = vec![db_entry("a.txt", "aaa", "aaa", "f1")];
 
-        let actions = reconcile(&local, &remote, &db);
+        let actions = reconcile(&local, &remote, &db, Direction::Both);
         assert_eq!(actions.len(), 1);
         assert!(matches!(&actions[0], SyncAction::RecordSynced { .. }));
     }
@@ -556,7 +644,7 @@ mod tests {
         let remote = vec![];
         let db = vec![];
 
-        let actions = reconcile(&local, &remote, &db);
+        let actions = reconcile(&local, &remote, &db, Direction::Both);
         assert_eq!(actions.len(), 1);
         assert!(
             matches!(&actions[0], SyncAction::Upload { relative_path, .. } if relative_path == "new.txt")
@@ -569,7 +657,7 @@ mod tests {
         let remote = vec![remote_file("new.txt", "xxx", "f2")];
         let db = vec![];
 
-        let actions = reconcile(&local, &remote, &db);
+        let actions = reconcile(&local, &remote, &db, Direction::Both);
         assert_eq!(actions.len(), 1);
         assert!(
             matches!(&actions[0], SyncAction::Download { relative_path, .. } if relative_path == "new.txt")
@@ -582,7 +670,7 @@ mod tests {
         let remote = vec![remote_file("a.txt", "aaa", "f1")];
         let db = vec![db_entry("a.txt", "aaa", "aaa", "f1")];
 
-        let actions = reconcile(&local, &remote, &db);
+        let actions = reconcile(&local, &remote, &db, Direction::Both);
         assert_eq!(actions.len(), 1);
         assert!(matches!(&actions[0], SyncAction::DeleteRemote { .. }));
     }
@@ -594,7 +682,7 @@ mod tests {
         let remote = vec![remote_file("a.txt", "ccc", "f1")];
         let db = vec![db_entry("a.txt", "aaa", "aaa", "f1")];
 
-        let actions = reconcile(&local, &remote, &db);
+        let actions = reconcile(&local, &remote, &db, Direction::Both);
         assert_eq!(actions.len(), 1);
         assert!(matches!(&actions[0], SyncAction::Download { .. }));
     }
@@ -605,7 +693,7 @@ mod tests {
         let remote = vec![];
         let db = vec![db_entry("a.txt", "aaa", "aaa", "f1")];
 
-        let actions = reconcile(&local, &remote, &db);
+        let actions = reconcile(&local, &remote, &db, Direction::Both);
         assert_eq!(actions.len(), 1);
         assert!(matches!(&actions[0], SyncAction::DeleteLocal { .. }));
     }
@@ -617,7 +705,7 @@ mod tests {
         let remote = vec![];
         let db = vec![db_entry("a.txt", "aaa", "aaa", "f1")];
 
-        let actions = reconcile(&local, &remote, &db);
+        let actions = reconcile(&local, &remote, &db, Direction::Both);
         assert_eq!(actions.len(), 1);
         assert!(matches!(&actions[0], SyncAction::Upload { .. }));
     }
@@ -628,7 +716,7 @@ mod tests {
         let remote = vec![];
         let db = vec![db_entry("a.txt", "aaa", "aaa", "f1")];
 
-        let actions = reconcile(&local, &remote, &db);
+        let actions = reconcile(&local, &remote, &db, Direction::Both);
         assert_eq!(actions.len(), 1);
         assert!(matches!(
             &actions[0],
@@ -672,21 +760,6 @@ mod tests {
 
     #[test]
     fn deletes_come_after_other_actions_and_deepest_first() {
-        fn remote_dir(path: &str, box_id: &str) -> RemoteEntry {
-            RemoteEntry {
-                is_dir: true,
-                sha1: None,
-                ..remote_file(path, "", box_id)
-            }
-        }
-        fn db_dir(path: &str, box_id: &str) -> SyncEntry {
-            SyncEntry {
-                entry_type: "folder".to_string(),
-                local_sha1: None,
-                remote_sha1: None,
-                ..db_entry(path, "", "", box_id)
-            }
-        }
         // DB tracks d, d/e, d/e/b.txt, d/a.txt, all on Box; local has none
         // of them; plus a new local file n.txt.
         let remote = vec![
@@ -701,7 +774,7 @@ mod tests {
             db_entry("d/e/b.txt", "bbb", "bbb", "b"),
             db_entry("d/a.txt", "aaa", "aaa", "a"),
         ];
-        let actions = reconcile(&[local_file("n.txt", "1")], &remote, &db);
+        let actions = reconcile(&[local_file("n.txt", "1")], &remote, &db, Direction::Both);
         let pos = |id: &str| {
             actions
                 .iter()
@@ -731,7 +804,7 @@ mod tests {
                 ..db_entry("d/t.txt", "old", "old", "ft")
             },
         ];
-        let actions = reconcile(&local, &[], &db);
+        let actions = reconcile(&local, &[], &db, Direction::Both);
         // The folder delete runs first and drops the entry of the deleted
         // folder; the upload then resolves its parent anew instead of using
         // the deleted Box folder "fd".
@@ -769,7 +842,7 @@ mod tests {
                 ..db_entry("d/t.txt", "old", "old", "ft")
             },
         ];
-        let actions = reconcile(&local, &[], &db);
+        let actions = reconcile(&local, &[], &db, Direction::Both);
         assert_eq!(
             actions,
             [
@@ -820,7 +893,7 @@ mod tests {
         // An empty new folder still goes to Box.
         assert_eq!(local_paths(&local), ["new"]);
         assert_eq!(
-            reconcile(&local, &remote, &[]),
+            reconcile(&local, &remote, &[], Direction::Both),
             [SyncAction::CreateRemoteDir {
                 relative_path: "new".into(),
                 parent_id: String::new()
@@ -886,10 +959,361 @@ mod tests {
     fn reconcile_ignores_alert_file() {
         // Local has only the alert file; DB/remote empty. No action for it.
         let local = vec![local_file(ALERT_FILENAME, "zzz")];
-        let actions = reconcile(&local, &[], &[]);
+        let actions = reconcile(&local, &[], &[], Direction::Both);
         assert!(
             actions.is_empty(),
             "alert file must be ignored, got: {actions:?}"
+        );
+    }
+
+    fn remote_dir(path: &str, box_id: &str) -> RemoteEntry {
+        RemoteEntry {
+            is_dir: true,
+            sha1: None,
+            ..remote_file(path, "", box_id)
+        }
+    }
+
+    fn db_dir(path: &str, box_id: &str) -> SyncEntry {
+        SyncEntry {
+            entry_type: "folder".to_string(),
+            local_sha1: None,
+            remote_sha1: None,
+            ..db_entry(path, "", "", box_id)
+        }
+    }
+
+    fn upload_entry(
+        local: Option<LocalEntry>,
+        remote: Option<RemoteEntry>,
+        db: Option<SyncEntry>,
+    ) -> Option<SyncAction> {
+        reconcile_entry(
+            "a",
+            local.as_ref(),
+            remote.as_ref(),
+            db.as_ref(),
+            Direction::Upload,
+        )
+    }
+
+    fn upload_version() -> Option<SyncAction> {
+        Some(SyncAction::UploadVersion {
+            relative_path: "a".into(),
+            file_id: "f1".into(),
+            etag: Some("etag1".into()),
+        })
+    }
+
+    fn upload() -> Option<SyncAction> {
+        Some(SyncAction::Upload {
+            relative_path: "a".into(),
+            parent_id: String::new(),
+        })
+    }
+
+    fn create_remote_dir() -> Option<SyncAction> {
+        Some(SyncAction::CreateRemoteDir {
+            relative_path: "a".into(),
+            parent_id: String::new(),
+        })
+    }
+
+    fn record_synced() -> Option<SyncAction> {
+        Some(SyncAction::RecordSynced {
+            relative_path: "a".into(),
+        })
+    }
+
+    fn trash(box_id: &str, is_dir: bool) -> Option<SyncAction> {
+        Some(SyncAction::DeleteRemote {
+            relative_path: "a".into(),
+            box_id: box_id.into(),
+            etag: Some("etag1".into()),
+            is_dir,
+        })
+    }
+
+    #[test]
+    fn upload_box_changed_reuploads() {
+        // The etag and id are those of the Box file as it is now: the upload
+        // sends If-Match.
+        let db = SyncEntry {
+            remote_etag: Some("old-etag".into()),
+            ..db_entry("a", "aaa", "aaa", "old-id")
+        };
+        let got = upload_entry(
+            Some(local_file("a", "aaa")),
+            Some(remote_file("a", "ccc", "f1")),
+            Some(db),
+        );
+        assert_eq!(got, upload_version());
+    }
+
+    #[test]
+    fn upload_both_changed_reuploads() {
+        let got = upload_entry(
+            Some(local_file("a", "bbb")),
+            Some(remote_file("a", "ccc", "f1")),
+            Some(db_entry("a", "aaa", "aaa", "f1")),
+        );
+        assert_eq!(got, upload_version());
+    }
+
+    #[test]
+    fn upload_local_changed_uploads() {
+        let got = upload_entry(
+            Some(local_file("a", "bbb")),
+            Some(remote_file("a", "aaa", "f1")),
+            Some(db_entry("a", "aaa", "aaa", "f1")),
+        );
+        assert_eq!(got, upload_version());
+    }
+
+    #[test]
+    fn upload_both_changed_same_content_records() {
+        let got = upload_entry(
+            Some(local_file("a", "bbb")),
+            Some(remote_file("a", "bbb", "f1")),
+            Some(db_entry("a", "aaa", "aaa", "f1")),
+        );
+        assert_eq!(got, record_synced());
+    }
+
+    #[test]
+    fn upload_unchanged_does_nothing() {
+        let got = upload_entry(
+            Some(local_file("a", "aaa")),
+            Some(remote_file("a", "aaa", "f1")),
+            Some(db_entry("a", "aaa", "aaa", "f1")),
+        );
+        assert_eq!(got, None);
+    }
+
+    #[test]
+    fn upload_folders_on_both_sides() {
+        let local = || Some(local_dir("a"));
+        let remote = || Some(remote_dir("a", "d1"));
+        assert_eq!(
+            upload_entry(local(), remote(), Some(db_dir("a", "d1"))),
+            None
+        );
+        assert_eq!(upload_entry(local(), remote(), None), record_synced());
+    }
+
+    #[test]
+    fn upload_new_both_same_records() {
+        let got = upload_entry(
+            Some(local_file("a", "aaa")),
+            Some(remote_file("a", "aaa", "f1")),
+            None,
+        );
+        assert_eq!(got, record_synced());
+    }
+
+    #[test]
+    fn upload_new_both_differ_reuploads() {
+        let got = upload_entry(
+            Some(local_file("a", "aaa")),
+            Some(remote_file("a", "ccc", "f1")),
+            None,
+        );
+        assert_eq!(got, upload_version());
+    }
+
+    #[test]
+    fn upload_type_mismatch_no_db_trashes() {
+        let got = upload_entry(
+            Some(local_dir("a")),
+            Some(remote_file("a", "ccc", "f1")),
+            None,
+        );
+        assert_eq!(got, trash("f1", false));
+    }
+
+    #[test]
+    fn upload_type_mismatch_with_db_trashes() {
+        let got = upload_entry(
+            Some(local_file("a", "aaa")),
+            Some(RemoteEntry {
+                etag: Some("etag1".into()),
+                ..remote_dir("a", "d1")
+            }),
+            Some(db_entry("a", "aaa", "aaa", "f1")),
+        );
+        assert_eq!(got, trash("d1", true));
+    }
+
+    #[test]
+    fn upload_local_only_uploads() {
+        assert_eq!(
+            upload_entry(Some(local_file("a", "aaa")), None, None),
+            upload()
+        );
+        assert_eq!(
+            upload_entry(Some(local_dir("a")), None, None),
+            create_remote_dir()
+        );
+    }
+
+    #[test]
+    fn upload_box_only_trashes() {
+        assert_eq!(
+            upload_entry(None, Some(remote_file("a", "aaa", "f1")), None),
+            trash("f1", false)
+        );
+        assert_eq!(
+            upload_entry(None, Some(remote_dir("a", "d1")), None),
+            trash("d1", true)
+        );
+    }
+
+    #[test]
+    fn upload_deleted_on_box_reuploads() {
+        assert_eq!(
+            upload_entry(
+                Some(local_file("a", "aaa")),
+                None,
+                Some(db_entry("a", "aaa", "aaa", "f1"))
+            ),
+            upload()
+        );
+        assert_eq!(
+            upload_entry(Some(local_dir("a")), None, Some(db_dir("a", "d1"))),
+            create_remote_dir()
+        );
+    }
+
+    #[test]
+    fn upload_deleted_on_box_local_changed_reuploads() {
+        let got = upload_entry(
+            Some(local_file("a", "bbb")),
+            None,
+            Some(db_entry("a", "aaa", "aaa", "f1")),
+        );
+        assert_eq!(got, upload());
+    }
+
+    #[test]
+    fn upload_deleted_locally_box_changed_trashes() {
+        let got = upload_entry(
+            None,
+            Some(remote_file("a", "ccc", "f1")),
+            Some(db_entry("a", "aaa", "aaa", "f1")),
+        );
+        assert_eq!(got, trash("f1", false));
+    }
+
+    #[test]
+    fn upload_db_only_removes_entry() {
+        let got = upload_entry(None, None, Some(db_entry("a", "aaa", "aaa", "f1")));
+        assert_eq!(got, Some(SyncAction::RemoveDbEntry { entry_id: 1 }));
+    }
+
+    #[test]
+    fn upload_never_returns_local_write() {
+        let locals = [
+            None,
+            Some(local_dir("a")),
+            Some(local_file("a", "old")),
+            Some(local_file("a", "new-local")),
+            Some(local_file("a", "new-box")),
+        ];
+        let remotes = [
+            None,
+            Some(remote_dir("a", "d1")),
+            Some(remote_file("a", "old", "f1")),
+            Some(remote_file("a", "new-local", "f1")),
+            Some(remote_file("a", "new-box", "f1")),
+        ];
+        let mut dbs = vec![None, Some(db_dir("a", "d1"))];
+        for local_sha in ["old", "new-local", "new-box"] {
+            for remote_sha in ["old", "new-local", "new-box"] {
+                dbs.push(Some(db_entry("a", local_sha, remote_sha, "f1")));
+            }
+        }
+        for local in &locals {
+            for remote in &remotes {
+                for db in &dbs {
+                    let got = upload_entry(local.clone(), remote.clone(), db.clone());
+                    assert!(
+                        !matches!(
+                            got,
+                            Some(
+                                SyncAction::Download { .. }
+                                    | SyncAction::DeleteLocal { .. }
+                                    | SyncAction::CreateLocalDir { .. }
+                                    | SyncAction::Conflict { .. }
+                            )
+                        ),
+                        "{got:?} for {local:?} {remote:?} {db:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The position of the Box delete of `path`.
+    fn trash_pos(actions: &[SyncAction], path: &str) -> usize {
+        actions
+            .iter()
+            .position(|a| {
+                matches!(a, SyncAction::DeleteRemote { relative_path, .. } if relative_path == path)
+            })
+            .unwrap_or_else(|| panic!("no DeleteRemote for {path}: {actions:?}"))
+    }
+
+    #[test]
+    fn upload_mismatch_defers_children() {
+        // "a" is a folder here and a file on Box.
+        let local = [
+            local_dir("a"),
+            local_dir("a/s"),
+            local_file("a/s/y", "2"),
+            local_file("a/x", "1"),
+        ];
+        let remote = [remote_file("a", "ccc", "f1")];
+        let actions = reconcile(&local, &remote, &[], Direction::Upload);
+        // Nothing below "a" can go to Box before the folder exists there.
+        assert_eq!(actions.len(), 1, "{actions:?}");
+        assert_eq!(trash_pos(&actions, "a"), 0);
+    }
+
+    #[test]
+    fn upload_mismatch_box_folder_is_emptied_first() {
+        // "a" is a file here and a folder on Box.
+        let local = [local_file("a", "1")];
+        let remote = [remote_dir("a", "d1"), remote_file("a/x", "2", "f1")];
+        let actions = reconcile(&local, &remote, &[], Direction::Upload);
+        assert_eq!(actions.len(), 2, "{actions:?}");
+        assert!(trash_pos(&actions, "a/x") < trash_pos(&actions, "a"));
+    }
+
+    #[test]
+    fn upload_folders_deleted_on_box_are_created_top_down_before_their_files() {
+        let local = [local_dir("a"), local_dir("a/b"), local_file("a/b/x", "1")];
+        let db = [
+            db_dir("a", "fa"),
+            db_dir("a/b", "fb"),
+            db_entry("a/b/x", "1", "1", "fx"),
+        ];
+        let actions = reconcile(&local, &[], &db, Direction::Upload);
+        assert_eq!(
+            actions,
+            [
+                SyncAction::CreateRemoteDir {
+                    relative_path: "a".into(),
+                    parent_id: String::new()
+                },
+                SyncAction::CreateRemoteDir {
+                    relative_path: "a/b".into(),
+                    parent_id: String::new()
+                },
+                SyncAction::Upload {
+                    relative_path: "a/b/x".into(),
+                    parent_id: String::new()
+                },
+            ]
         );
     }
 }

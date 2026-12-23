@@ -219,8 +219,6 @@ impl SyncRoot {
     }
 
     /// The `direction` of this root. Assumes `validate` passed.
-    // The engine reads this once upload-only roots are handled there.
-    #[allow(dead_code)]
     pub fn direction(&self) -> Direction {
         match self.direction_raw.as_deref() {
             Some("upload") => Direction::Upload,
