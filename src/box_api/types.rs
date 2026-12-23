@@ -75,6 +75,8 @@ pub struct BoxFile {
     pub file_version: Option<FileVersionMini>,
     #[serde(default)]
     pub item_status: Option<String>,
+    #[serde(default)]
+    pub path_collection: Option<PathCollection>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

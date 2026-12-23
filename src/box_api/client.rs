@@ -22,6 +22,16 @@ pub struct BoxClient {
     #[cfg(test)]
     pub(crate) test_folder_info:
         std::sync::Mutex<Option<std::collections::HashMap<String, super::types::BoxFolder>>>,
+    /// File metadata by file ID that tests use in place of Box.
+    #[cfg(test)]
+    pub(crate) test_files:
+        std::sync::Mutex<Option<std::collections::HashMap<String, super::types::BoxFile>>>,
+    /// The metadata requests answered from the two maps above.
+    #[cfg(test)]
+    pub(crate) test_reads: std::sync::Mutex<Vec<String>>,
+    /// With a list here, calls that change Box succeed and are only listed.
+    #[cfg(test)]
+    pub(crate) test_writes: std::sync::Mutex<Option<Vec<String>>>,
 }
 
 impl BoxClient {
@@ -39,6 +49,24 @@ impl BoxClient {
             test_folders: std::sync::Mutex::new(None),
             #[cfg(test)]
             test_folder_info: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            test_files: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            test_reads: std::sync::Mutex::new(Vec::new()),
+            #[cfg(test)]
+            test_writes: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// List a call that changes Box; false when the test does not stub them.
+    #[cfg(test)]
+    pub(crate) fn test_write(&self, call: String) -> bool {
+        match self.test_writes.lock().unwrap().as_mut() {
+            Some(writes) => {
+                writes.push(call);
+                true
+            }
+            None => false,
         }
     }
 

@@ -1682,14 +1682,172 @@ impl SyncEngine {
         }
     }
 
-    /// Whether an event may run `action`. A Box call lies between the
-    /// vanished-root gate and the look at the local path, so an upload-only
-    /// root may have been unmounted in between: a Box delete needs the gate
-    /// to pass once more.
-    async fn event_action_allowed(&self, root_index: i64, action: &SyncAction) -> Result<bool> {
-        let upload_only = self.config.sync[root_index as usize].is_upload_only();
-        if upload_only && matches!(action, SyncAction::DeleteRemote { .. }) {
-            return self.targeted_guard(root_index).await;
+    /// Whether an event may run `action`, which was decided for the Box item
+    /// `remote`. Only an upload-only root is checked.
+    ///
+    /// A Box call lies between the vanished-root gate and the look at the
+    /// local path, so the root may have been unmounted in between: a Box
+    /// delete needs the gate to pass once more.
+    ///
+    /// The tracked Box IDs date from the last sync. When a tracked folder was
+    /// moved to another place on Box, a file added there would be trashed
+    /// as "new on Box", so Box has to confirm the place first. Without that
+    /// nothing changes and the next full pass, which lists the real tree,
+    /// decides.
+    async fn event_action_allowed(
+        &self,
+        root_index: i64,
+        action: &SyncAction,
+        remote: Option<&RemoteEntry>,
+    ) -> Result<bool> {
+        if !self.config.sync[root_index as usize].is_upload_only() {
+            return Ok(true);
+        }
+        if matches!(action, SyncAction::DeleteRemote { .. })
+            && !self.targeted_guard(root_index).await?
+        {
+            return Ok(false);
+        }
+        let in_place = match action {
+            SyncAction::DeleteRemote {
+                relative_path,
+                box_id,
+                is_dir,
+                ..
+            } => self
+                .box_item_place(root_index, relative_path, box_id, *is_dir)
+                .await
+                .map(|place| place == BoxItemPlace::AsTracked),
+            SyncAction::UploadVersion {
+                relative_path,
+                file_id,
+                ..
+            } => self
+                .box_item_place(root_index, relative_path, file_id, false)
+                .await
+                .map(|place| place == BoxItemPlace::AsTracked),
+            // Records the Box ID and may set the time stamp on Box.
+            SyncAction::RecordSynced { relative_path } => match remote {
+                Some(r) => self
+                    .box_item_place(root_index, relative_path, &r.box_id, r.is_dir)
+                    .await
+                    .map(|place| place == BoxItemPlace::AsTracked),
+                None => Ok(true),
+            },
+            SyncAction::Upload { relative_path, .. }
+            | SyncAction::CreateRemoteDir { relative_path, .. } => {
+                self.receivers_in_root(root_index, relative_path).await
+            }
+            SyncAction::Download { .. }
+            | SyncAction::DeleteLocal { .. }
+            | SyncAction::CreateLocalDir { .. }
+            | SyncAction::Conflict { .. }
+            | SyncAction::RemoveDbEntry { .. }
+            | SyncAction::TrashRemote { .. } => Ok(true),
+        };
+        let path = action_path(action).unwrap_or("");
+        match in_place {
+            Ok(true) => Ok(true),
+            Ok(false) => {
+                tracing::info!(
+                    path = %path,
+                    "nothing changed on Box: the item or its folder was moved there, \
+                     the next full sync handles it"
+                );
+                Ok(false)
+            }
+            Err(e) => {
+                tracing::warn!(
+                    path = %path,
+                    error = format!("{e:#}"),
+                    "nothing changed on Box: cannot check where the item is, \
+                     the next full sync handles it"
+                );
+                Ok(false)
+            }
+        }
+    }
+
+    /// Ask Box where an item is now: below the Box folder of the root and in
+    /// the folder tracked for `relative_path`, or not. An error means that Box
+    /// gave no usable answer.
+    async fn box_item_place(
+        &self,
+        root_index: i64,
+        relative_path: &str,
+        box_id: &str,
+        is_dir: bool,
+    ) -> Result<BoxItemPlace> {
+        let answer = if is_dir {
+            self.client
+                .get_folder_info(box_id)
+                .await
+                .map(|f| (f.item_status, f.parent, f.path_collection))
+        } else {
+            self.client
+                .get_file(box_id)
+                .await
+                .map(|f| (f.item_status, f.parent, f.path_collection))
+        };
+        let (status, parent, path) = match answer {
+            Ok(a) => a,
+            Err(e) if classify_delete_error(&e) == DeleteFailure::NotFound => {
+                return Ok(BoxItemPlace::Gone);
+            }
+            Err(e) => return Err(e),
+        };
+        if status.as_deref() == Some("trashed") {
+            return Ok(BoxItemPlace::Gone);
+        }
+        let (Some(parent), Some(path)) = (parent, path) else {
+            anyhow::bail!("Box did not tell where item {box_id} is");
+        };
+        let root_folder = &self.config.sync[root_index as usize].box_folder_id;
+        let expected = self
+            .resolve_parent_id_from_db(relative_path, root_index)
+            .await?;
+        let as_tracked = path.entries.iter().any(|f| f.id == *root_folder)
+            && expected.is_some_and(|id| id == parent.id);
+        Ok(if as_tracked {
+            BoxItemPlace::AsTracked
+        } else {
+            BoxItemPlace::Elsewhere
+        })
+    }
+
+    /// Whether the tracked Box folders that receive something when
+    /// `relative_path` is sent are still in the Box folder of the root: its
+    /// parent, or for a parent not yet on Box the folder the missing ones are
+    /// created in.
+    async fn receivers_in_root(&self, root_index: i64, relative_path: &str) -> Result<bool> {
+        let root_folder = &self.config.sync[root_index as usize].box_folder_id;
+        let mut last_tracked = root_folder.clone();
+        let mut receivers = Vec::new();
+        for (end, _) in relative_path.match_indices('/') {
+            let entry = state::get_by_path(&self.pool, root_index, &relative_path[..end]).await?;
+            match entry.and_then(|e| e.box_id) {
+                Some(box_id) => last_tracked = box_id,
+                None => receivers.push(last_tracked.clone()),
+            }
+        }
+        receivers.push(last_tracked);
+        receivers.dedup();
+        for folder_id in receivers.iter().filter(|id| *id != root_folder) {
+            let folder = match self.client.get_folder_info(folder_id).await {
+                Ok(folder) => folder,
+                Err(e) if classify_delete_error(&e) == DeleteFailure::NotFound => return Ok(false),
+                Err(e) => return Err(e),
+            };
+            if folder.item_status.as_deref() == Some("trashed") {
+                return Ok(false);
+            }
+            anyhow::ensure!(
+                folder.path_collection.is_some(),
+                "Box did not tell where folder {folder_id} is"
+            );
+            if !folder.ancestor_ids().contains(root_folder) {
+                return Ok(false);
+            }
         }
         Ok(true)
     }
@@ -1739,7 +1897,10 @@ impl SyncEngine {
         };
 
         tracing::debug!(path = %relative_path, action = ?action, "targeted action");
-        if !self.event_action_allowed(root_index, &action).await? {
+        if !self
+            .event_action_allowed(root_index, &action, remote.as_ref())
+            .await?
+        {
             return Ok(SyncOutcome::default());
         }
 
@@ -1845,7 +2006,10 @@ impl SyncEngine {
         };
 
         tracing::debug!(path = %relative_path, action = ?action, "targeted action");
-        if !self.event_action_allowed(root_index, &action).await? {
+        if !self
+            .event_action_allowed(root_index, &action, remote.as_ref())
+            .await?
+        {
             return Ok(SyncOutcome::default());
         }
 
@@ -2279,6 +2443,8 @@ impl SyncEngine {
     /// Delete one tracked item below a locally deleted folder on Box.
     /// Returns whether Box was changed. With `retry` (a synced file below a
     /// folder could not be deleted) a non-empty folder keeps its DB entry.
+    /// In an upload-only root an item that was moved on Box stays there, and
+    /// so does its DB entry, which the next full pass drops.
     async fn delete_remote_entry(
         &self,
         base_path: &Path,
@@ -2302,6 +2468,26 @@ impl SyncEngine {
             state::delete_entry(&self.pool, entry.id).await?;
             return Ok(false);
         };
+        // The Box ID comes from the DB, so the item may have been moved to a
+        // place outside the root since. A full pass gets here with such an
+        // entry too, when an earlier Box call for it failed in that pass.
+        if upload_only {
+            let is_dir = entry.entry_type == "folder";
+            match self
+                .box_item_place(entry.sync_root_index, rel, box_id, is_dir)
+                .await?
+            {
+                BoxItemPlace::AsTracked => {}
+                BoxItemPlace::Elsewhere => {
+                    tracing::info!(path = %rel, "kept on Box: it was moved there");
+                    return Ok(false);
+                }
+                BoxItemPlace::Gone => {
+                    state::delete_entry(&self.pool, entry.id).await?;
+                    return Ok(false);
+                }
+            }
+        }
         let result = if entry.entry_type == "folder" {
             // No etag: Box only ever deletes an empty folder here, and a
             // folder's stored etag may be stale.
@@ -2579,6 +2765,16 @@ fn cached_sha1(
     } else {
         None
     }
+}
+
+/// Where a Box item is now, compared with where it is tracked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoxItemPlace {
+    /// In the Box folder of the root, in the folder tracked for its path.
+    AsTracked,
+    Elsewhere,
+    /// Deleted or in the Box trash.
+    Gone,
 }
 
 /// Why Box refused a delete, read from the error text.
@@ -4395,15 +4591,347 @@ mod guard_tests {
             relative_path: "a.txt".into(),
         };
 
+        let in_root = serde_json::json!({
+            "id": "b", "name": "a.txt", "size": 1, "parent": {"id": "123"},
+            "path_collection": {"entries": [{"id": "0"}, {"id": "123"}]}
+        });
+        *upload.client.test_files.lock().unwrap() =
+            Some([("b".into(), serde_json::from_value(in_root).unwrap())].into());
+
         std::fs::write(p.join("b.txt"), b"b").unwrap();
-        assert!(upload.event_action_allowed(0, &delete).await.unwrap());
+        assert!(upload.event_action_allowed(0, &delete, None).await.unwrap());
 
         std::fs::remove_file(p.join("b.txt")).unwrap();
-        assert!(upload.event_action_allowed(0, &record).await.unwrap());
-        assert!(both.event_action_allowed(0, &delete).await.unwrap());
+        assert!(upload.event_action_allowed(0, &record, None).await.unwrap());
+        assert!(both.event_action_allowed(0, &delete, None).await.unwrap());
         assert!(!state::is_suspended(&both_pool, 0).await.unwrap());
-        assert!(!upload.event_action_allowed(0, &delete).await.unwrap());
+        assert!(!upload.event_action_allowed(0, &delete, None).await.unwrap());
         assert!(state::is_suspended(&pool, 0).await.unwrap());
+    }
+
+    /// Root on Box folder `box_root` that tracks the folder "d" (Box ID
+    /// "fd") with the file "d/t.txt" ("ft"). Both exist locally, next to
+    /// "keep.txt". Box answers come from `place`, changes are only listed.
+    struct MovedFixture {
+        root: tempfile::TempDir,
+        _tokens: tempfile::TempDir,
+        engine: SyncEngine,
+    }
+
+    impl MovedFixture {
+        async fn new(upload_only: bool, box_root: &str) -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let tokens = tempfile::tempdir().unwrap();
+            let pool = tracked_folder(root.path(), b"t", None).await;
+            std::fs::write(root.path().join("keep.txt"), b"k").unwrap();
+            let mut engine = upload_engine(root.path(), tokens.path(), pool);
+            engine.config.sync[0].box_folder_id = box_root.into();
+            if !upload_only {
+                engine.config.sync[0].direction_raw = None;
+            }
+            *engine.client.test_files.lock().unwrap() = Some(Default::default());
+            *engine.client.test_folder_info.lock().unwrap() = Some(Default::default());
+            *engine.client.test_writes.lock().unwrap() = Some(Vec::new());
+            Self {
+                root,
+                _tokens: tokens,
+                engine,
+            }
+        }
+
+        /// Put a Box item ("fd" is the folder, any other ID a file) into the
+        /// folders `above`, outermost first; `None` for an answer without a
+        /// path. A file has the content of the last sync.
+        fn place(&self, id: &str, above: Option<&[&str]>) {
+            let mut info = serde_json::json!({
+                "id": id, "name": "n", "size": 1, "sha1": "x", "item_status": "active"
+            });
+            if let Some(above) = above {
+                let entries: Vec<_> = above.iter().map(|a| serde_json::json!({"id": a})).collect();
+                info["parent"] = serde_json::json!({"id": above.last().unwrap()});
+                info["path_collection"] = serde_json::json!({ "entries": entries });
+            }
+            let client = &self.engine.client;
+            if id == "fd" {
+                let mut folders = client.test_folder_info.lock().unwrap();
+                let folder = serde_json::from_value(info).unwrap();
+                folders.as_mut().unwrap().insert(id.into(), folder);
+            } else {
+                let mut files = client.test_files.lock().unwrap();
+                let file = serde_json::from_value(info).unwrap();
+                files.as_mut().unwrap().insert(id.into(), file);
+            }
+        }
+
+        fn delete_locally(&self, path: &str) {
+            let path = self.root.path().join(path);
+            if path.is_dir() {
+                std::fs::remove_dir_all(path).unwrap();
+            } else {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+
+        async fn local_change(&self, path: &str) {
+            self.engine.sync_local_change(0, path).await.unwrap();
+        }
+
+        /// Box reports a change of the file `id` named `name` in "fd".
+        async fn box_change(&self, id: &str, name: &str) {
+            let ev = super::RemoteEvent {
+                event_type: "ITEM_UPLOAD".into(),
+                box_id: Some(id.into()),
+                name: Some(name.into()),
+                parent_id: Some("fd".into()),
+            };
+            self.engine.sync_remote_change(0, &ev).await.unwrap();
+        }
+
+        /// A full pass that finds `folders` on Box.
+        async fn full_pass(&self, folders: &[(&str, Vec<crate::box_api::types::BoxItem>)]) {
+            *self.engine.client.test_folders.lock().unwrap() = Some(
+                folders
+                    .iter()
+                    .map(|(id, items)| (id.to_string(), items.clone()))
+                    .collect(),
+            );
+            self.engine.sync_root(0).await.unwrap();
+        }
+
+        /// The changes made on Box since the last call.
+        fn writes(&self) -> Vec<String> {
+            let mut writes = self.engine.client.test_writes.lock().unwrap();
+            std::mem::take(writes.as_mut().unwrap())
+        }
+
+        async fn tracked(&self) -> Vec<String> {
+            let rows = state::get_all_for_root(&self.engine.pool, 0).await.unwrap();
+            let mut paths: Vec<String> = rows.into_iter().map(|e| e.relative_path).collect();
+            paths.sort();
+            paths
+        }
+    }
+
+    const OUTSIDE: Option<&[&str]> = Some(&["0", "999"]);
+    const IN_ROOT: Option<&[&str]> = Some(&["0", "123"]);
+    const IN_D: Option<&[&str]> = Some(&["0", "123", "fd"]);
+    const IN_MOVED_D: Option<&[&str]> = Some(&["0", "999", "fd"]);
+
+    #[tokio::test]
+    async fn new_box_file_in_a_folder_moved_out_of_the_root_stays() {
+        let f = MovedFixture::new(true, "123").await;
+        f.place("new", IN_MOVED_D);
+        f.box_change("new", "new.txt").await;
+        assert!(f.writes().is_empty());
+        assert_eq!(f.tracked().await, ["d", "d/t.txt"]);
+    }
+
+    #[tokio::test]
+    async fn local_delete_leaves_a_box_file_moved_out_of_the_root() {
+        let f = MovedFixture::new(true, "123").await;
+        f.place("ft", OUTSIDE);
+        f.delete_locally("d/t.txt");
+        f.local_change("d/t.txt").await;
+        assert!(f.writes().is_empty());
+        assert_eq!(f.tracked().await, ["d", "d/t.txt"]);
+
+        // The full pass drops the row and touches no Box item outside.
+        f.full_pass(&[("123", vec![box_folder("fd", "d")]), ("fd", vec![])])
+            .await;
+        assert_eq!(f.writes(), ["upload keep.txt to 123"]);
+        assert_eq!(f.tracked().await, ["d", "keep.txt"]);
+    }
+
+    #[tokio::test]
+    async fn edit_of_a_box_file_moved_out_of_the_root_is_not_undone() {
+        let f = MovedFixture::new(true, "123").await;
+        f.place("ft", OUTSIDE);
+        f.box_change("ft", "t.txt").await;
+        f.local_change("d/t.txt").await;
+        assert!(f.writes().is_empty());
+
+        // The full pass uploads the file to its place in the root again.
+        f.full_pass(&[("123", vec![box_folder("fd", "d")]), ("fd", vec![])])
+            .await;
+        let mut writes = f.writes();
+        writes.sort();
+        assert_eq!(writes, ["upload keep.txt to 123", "upload t.txt to fd"]);
+        let row = state::get_by_path(&f.engine.pool, 0, "d/t.txt")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.box_id.as_deref(), Some("new"));
+    }
+
+    #[tokio::test]
+    async fn local_delete_leaves_a_box_folder_moved_out_of_the_root() {
+        let f = MovedFixture::new(true, "123").await;
+        f.place("fd", OUTSIDE);
+        f.place("ft", IN_MOVED_D);
+        f.delete_locally("d");
+        f.local_change("d").await;
+        assert!(f.writes().is_empty());
+        assert_eq!(f.tracked().await, ["d", "d/t.txt"]);
+
+        f.full_pass(&[("123", vec![])]).await;
+        assert_eq!(f.writes(), ["upload keep.txt to 123"]);
+        assert_eq!(f.tracked().await, ["keep.txt"]);
+    }
+
+    /// The folder is in its place, a file in it is not, or Box gives no
+    /// usable answer about the file.
+    #[tokio::test]
+    async fn local_folder_delete_checks_each_tracked_box_item() {
+        for file_place in [Some(OUTSIDE), Some(IN_ROOT), Some(None), None] {
+            let f = MovedFixture::new(true, "123").await;
+            f.place("fd", IN_ROOT);
+            if let Some(above) = file_place {
+                f.place("ft", above);
+            }
+            f.delete_locally("d");
+            f.local_change("d").await;
+            assert_eq!(f.writes(), ["delete folder fd"], "{file_place:?}");
+            assert_eq!(f.tracked().await, ["d/t.txt"], "{file_place:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn events_act_on_box_items_in_their_place() {
+        let f = MovedFixture::new(true, "123").await;
+        f.place("fd", IN_ROOT);
+        f.place("ft", IN_D);
+        f.place("new", IN_D);
+
+        f.box_change("new", "new.txt").await;
+        assert_eq!(f.writes(), ["delete file new"]);
+        f.box_change("ft", "t.txt").await;
+        assert_eq!(f.writes(), ["upload version ft"]);
+        *f.engine.client.test_folders.lock().unwrap() = Some([("fd".into(), vec![])].into());
+        std::fs::write(f.root.path().join("d/y.txt"), b"y").unwrap();
+        f.local_change("d/y.txt").await;
+        assert_eq!(f.writes(), ["upload y.txt to fd"]);
+        f.delete_locally("d/t.txt");
+        f.local_change("d/t.txt").await;
+        assert_eq!(f.writes(), ["delete file ft"]);
+        f.delete_locally("d");
+        f.local_change("d").await;
+        assert_eq!(f.writes(), ["delete file new", "delete folder fd"]);
+        assert!(f.tracked().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn events_send_nothing_into_a_box_folder_moved_out_of_the_root() {
+        for folder_place in [Some(OUTSIDE), Some(None), None] {
+            let f = MovedFixture::new(true, "123").await;
+            if let Some(above) = folder_place {
+                f.place("fd", above);
+            }
+            let same: crate::box_api::types::BoxItem = serde_json::from_value(serde_json::json!({
+                "type": "file", "id": "same", "name": "same.txt",
+                "sha1": crate::util::hash::compute_sha1(&f.root.path().join("keep.txt"))
+                    .await
+                    .unwrap(),
+                "content_modified_at": "2001-01-01T00:00:00Z"
+            }))
+            .unwrap();
+            f.place("same", folder_place.flatten().and(IN_MOVED_D));
+            *f.engine.client.test_folders.lock().unwrap() =
+                Some([("fd".into(), vec![same])].into());
+            std::fs::create_dir_all(f.root.path().join("d/p/q")).unwrap();
+            for file in ["d/y.txt", "d/same.txt", "d/p/q/z.txt"] {
+                std::fs::write(f.root.path().join(file), b"k").unwrap();
+            }
+            for path in ["d/y.txt", "d/same.txt", "d/p", "d/p/q/z.txt"] {
+                f.local_change(path).await;
+                assert!(f.writes().is_empty(), "{path} {folder_place:?}");
+            }
+            assert_eq!(f.tracked().await, ["d", "d/t.txt"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn events_wait_when_box_does_not_tell_the_place() {
+        let f = MovedFixture::new(true, "123").await;
+        f.delete_locally("d/t.txt");
+        f.place("ft", None);
+        let log = warnings_of(async {
+            f.local_change("d/t.txt").await;
+            true
+        })
+        .await;
+        assert!(log.contains("d/t.txt"), "{log}");
+
+        // Box answers the first question of the event, but not the second.
+        f.engine
+            .client
+            .test_files
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .clear();
+        let delete = super::SyncAction::DeleteRemote {
+            relative_path: "d/t.txt".into(),
+            box_id: "ft".into(),
+            etag: None,
+            is_dir: false,
+        };
+        assert!(
+            !f.engine
+                .event_action_allowed(0, &delete, None)
+                .await
+                .unwrap()
+        );
+
+        // A moved item is nothing to warn about.
+        f.place("ft", OUTSIDE);
+        let log = warnings_of(async {
+            f.local_change("d/t.txt").await;
+            true
+        })
+        .await;
+        assert!(log.is_empty(), "{log}");
+        assert!(f.writes().is_empty());
+        assert_eq!(f.tracked().await, ["d", "d/t.txt"]);
+    }
+
+    #[tokio::test]
+    async fn events_work_in_a_root_on_the_top_box_folder() {
+        let f = MovedFixture::new(true, "0").await;
+        f.place("fd", Some(&["0"]));
+        f.place("ft", Some(&["0", "fd"]));
+        f.delete_locally("d/t.txt");
+        f.local_change("d/t.txt").await;
+        assert_eq!(f.writes(), ["delete file ft"]);
+        f.place("ft", Some(&["0", "999"]));
+        std::fs::write(f.root.path().join("d/t.txt"), b"t").unwrap();
+        let mut row = entry("d/t.txt");
+        row.box_id = Some("ft".into());
+        state::upsert(&f.engine.pool, &row).await.unwrap();
+        f.box_change("ft", "t.txt").await;
+        assert!(f.writes().is_empty());
+    }
+
+    /// Two-way roots work as before the check: they ask Box once.
+    #[tokio::test]
+    async fn two_way_events_do_not_ask_where_the_item_is() {
+        let f = MovedFixture::new(false, "123").await;
+        f.place("ft", OUTSIDE);
+        f.place("fd", OUTSIDE);
+        f.delete_locally("d/t.txt");
+        f.local_change("d/t.txt").await;
+        assert_eq!(f.writes(), ["delete file ft"]);
+        let reads = || std::mem::take(&mut *f.engine.client.test_reads.lock().unwrap());
+        assert_eq!(reads(), ["file ft"]);
+        f.delete_locally("d");
+        f.local_change("d").await;
+        assert_eq!(f.writes(), ["delete folder fd"]);
+        assert_eq!(reads(), ["folder fd"]);
+    }
+
+    fn box_folder(id: &str, name: &str) -> crate::box_api::types::BoxItem {
+        serde_json::from_value(serde_json::json!({"type": "folder", "id": id, "name": name}))
+            .unwrap()
     }
 
     /// The row of a replaced Box file was just written anew by

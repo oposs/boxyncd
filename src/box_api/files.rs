@@ -16,12 +16,25 @@ const CHUNKED_UPLOAD_THRESHOLD: u64 = 20 * 1024 * 1024;
 impl BoxClient {
     /// Get file metadata.
     pub async fn get_file(&self, file_id: &str) -> Result<BoxFile> {
+        #[cfg(test)]
+        if let Some(files) = self.test_files.lock().unwrap().as_ref() {
+            self.test_reads
+                .lock()
+                .unwrap()
+                .push(format!("file {file_id}"));
+            return files
+                .get(file_id)
+                .cloned()
+                .with_context(|| format!("no test file {file_id}"));
+        }
+
         let resp = self
             .api_request(
                 Method::GET,
                 &format!(
                     "/files/{file_id}?fields=id,name,etag,sha1,size,\
-                     modified_at,content_modified_at,parent,file_version,item_status"
+                     modified_at,content_modified_at,parent,file_version,item_status,\
+                     path_collection"
                 ),
             )
             .send()
@@ -65,6 +78,13 @@ impl BoxClient {
         remote_name: &str,
         content_modified_at: Option<&str>,
     ) -> Result<BoxFile> {
+        #[cfg(test)]
+        if self.test_write(format!("upload {remote_name} to {parent_id}")) {
+            return Ok(serde_json::from_value(
+                serde_json::json!({"id": "new", "name": remote_name, "size": 1}),
+            )?);
+        }
+
         let metadata = tokio::fs::metadata(local_path)
             .await
             .with_context(|| format!("Cannot stat {}", local_path.display()))?;
@@ -141,6 +161,13 @@ impl BoxClient {
         local_path: &Path,
         content_modified_at: Option<&str>,
     ) -> Result<BoxFile> {
+        #[cfg(test)]
+        if self.test_write(format!("upload version {file_id}")) {
+            return Ok(serde_json::from_value(
+                serde_json::json!({"id": file_id, "name": "f", "size": 1}),
+            )?);
+        }
+
         let metadata = tokio::fs::metadata(local_path)
             .await
             .with_context(|| format!("Cannot stat {}", local_path.display()))?;
@@ -211,6 +238,13 @@ impl BoxClient {
         file_id: &str,
         content_modified_at: &str,
     ) -> Result<BoxFile> {
+        #[cfg(test)]
+        if self.test_write(format!("set time {file_id}")) {
+            return Ok(serde_json::from_value(
+                serde_json::json!({"id": file_id, "name": "f", "size": 1}),
+            )?);
+        }
+
         #[derive(serde::Serialize)]
         struct UpdateBody {
             content_modified_at: String,
@@ -238,6 +272,11 @@ impl BoxClient {
 
     /// Delete a file on Box.
     pub async fn delete_file(&self, file_id: &str, etag: Option<&str>) -> Result<()> {
+        #[cfg(test)]
+        if self.test_write(format!("delete file {file_id}")) {
+            return Ok(());
+        }
+
         let mut req = self.api_request(Method::DELETE, &format!("/files/{file_id}"));
         if let Some(etag) = etag {
             req = req.header("if-match", etag);

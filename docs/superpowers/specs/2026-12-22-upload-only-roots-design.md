@@ -201,6 +201,18 @@ files (filter file template, filter report, local alert file).
   moved on Box, so each full pass checks again; events between two passes use
   its result. If Box cannot be reached, the upload-only root does not sync
   until the check has passed, also when an earlier one had passed. (My call.)
+- **Items moved on Box (ruling R20).** An event finds its Box item by the ID
+  in the DB, which dates from the last sync. When folder DAK was moved out of
+  the root on Box, a file added to it there would be trashed as "new on Box".
+  Before an event changes anything on Box, Box therefore has to confirm the
+  place: for a delete, a new version or a time stamp, the item's
+  `path_collection` contains `box_folder_id` and its parent is the folder
+  tracked for the path; for an upload or a new folder, the receiving folder is
+  below `box_folder_id`. The same check runs for each tracked item below a
+  folder that was deleted locally, there in the full pass too. On a mismatch
+  (logged at info) or without a usable answer (logged at warn) nothing changes
+  on Box and the DB row stays; the next full pass lists the real tree and
+  drops or renews the row. Two-way roots are not checked.
 - **Config rules need confirmation.** For an upload-only root with a filter
   file, the confirmation key covers the root's `direction`, its
   `box_folder_id` and its `config.toml` rules as well as the filter-file

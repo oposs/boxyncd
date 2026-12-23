@@ -58,6 +58,13 @@ impl BoxClient {
 
     /// Create a new folder.
     pub async fn create_folder(&self, name: &str, parent_id: &str) -> Result<BoxFolder> {
+        #[cfg(test)]
+        if self.test_write(format!("create folder {name} in {parent_id}")) {
+            return Ok(serde_json::from_value(
+                serde_json::json!({"id": format!("new-{name}"), "name": name}),
+            )?);
+        }
+
         let body = CreateFolderRequest {
             name: name.to_string(),
             parent: ParentRef {
@@ -85,6 +92,10 @@ impl BoxClient {
     pub async fn get_folder_info(&self, folder_id: &str) -> Result<BoxFolder> {
         #[cfg(test)]
         if let Some(infos) = self.test_folder_info.lock().unwrap().as_ref() {
+            self.test_reads
+                .lock()
+                .unwrap()
+                .push(format!("folder {folder_id}"));
             return infos
                 .get(folder_id)
                 .cloned()
@@ -114,6 +125,11 @@ impl BoxClient {
     /// Sent without `If-Match`: a folder's etag changes whenever its children
     /// change, so a stored one is stale as soon as the children are deleted.
     pub async fn delete_folder(&self, folder_id: &str) -> Result<()> {
+        #[cfg(test)]
+        if self.test_write(format!("delete folder {folder_id}")) {
+            return Ok(());
+        }
+
         let resp = self
             .api_request(Method::DELETE, &format!("/folders/{folder_id}"))
             .send()
