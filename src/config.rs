@@ -436,7 +436,9 @@ pub fn sync_root_paths(path: Option<&Path>) -> Result<Vec<PathBuf>> {
 
 /// Refuse an upload-only root whose `local_path` is the same as, contains or
 /// lies inside the one of a two-way root: the two-way root would write Box
-/// changes into the folder that must not get any.
+/// changes into the folder that must not get any. The same holds for the
+/// `remote_trash_path` of a two-way root: boxyncd moves files into it, and the
+/// cleanup removes every empty folder below it.
 fn check_local_overlaps(roots: &[SyncRoot]) -> Result<()> {
     for upload in roots.iter().filter(|r| r.is_upload_only()) {
         let upload_path = resolve_existing(&upload.local_path);
@@ -451,18 +453,40 @@ fn check_local_overlaps(roots: &[SyncRoot]) -> Result<()> {
                     both.local_path.display()
                 );
             }
+            if let Some(trash) = both.resolved_remote_trash_path() {
+                let trash_path = resolve_existing(&trash);
+                if upload_path.starts_with(&trash_path) || trash_path.starts_with(&upload_path) {
+                    anyhow::bail!(
+                        "local_path {} of an upload-only root overlaps remote_trash_path {} of \
+                         root {}; boxyncd would move files into the upload-only folder or \
+                         remove empty folders from it",
+                        upload.local_path.display(),
+                        trash.display(),
+                        both.local_path.display()
+                    );
+                }
+            }
         }
     }
     Ok(())
 }
 
-/// `path` with the symbolic links in its existing part resolved. The rest,
-/// such as a folder that is not mounted yet, stays as written.
+/// `path` with the symbolic links in its existing part resolved. In the rest,
+/// such as a folder that is not mounted yet, only `..` is resolved.
 fn resolve_existing(path: &Path) -> PathBuf {
     path.ancestors()
         .find_map(|existing| {
             let rest = path.strip_prefix(existing).ok()?;
-            Some(std::fs::canonicalize(existing).ok()?.join(rest))
+            let mut resolved = std::fs::canonicalize(existing).ok()?;
+            for part in rest.components() {
+                match part {
+                    std::path::Component::ParentDir => {
+                        resolved.pop();
+                    }
+                    part => resolved.push(part),
+                }
+            }
+            Some(resolved)
         })
         .unwrap_or_else(|| path.to_path_buf())
 }
@@ -563,6 +587,33 @@ mod tests {
         // Harmless: neither root writes where the other must not.
         overlap_check(&[(share, "upload"), (lib, "upload")]).unwrap();
         overlap_check(&[(share, "both"), (lib, "both")]).unwrap();
+    }
+
+    #[test]
+    fn local_trash_must_not_overlap_an_upload_only_folder() {
+        let check = |trash: &str| {
+            let mut upload = root("direction='upload'");
+            upload.local_path = "/no-such-dir/share/up".into();
+            let mut both = root(&format!("remote_trash_path='{trash}'"));
+            both.local_path = "/no-such-dir/both".into();
+            check_local_overlaps(&[both, upload])
+        };
+        for trash in [
+            "/no-such-dir/share/up",
+            "/no-such-dir/share/up/.trash",
+            // The cleanup removes empty folders anywhere below the trash.
+            "/no-such-dir/share",
+            // Relative to local_path.
+            "../share/up/.trash",
+        ] {
+            let err = check(trash).unwrap_err().to_string();
+            assert!(err.contains("remote_trash_path"), "{err}");
+            assert!(err.contains(trash), "{err}");
+            assert!(err.contains("/no-such-dir/share/up"), "{err}");
+        }
+        for trash in [".trash", "/no-such-dir/share/up2", "../share/trash"] {
+            check(trash).unwrap();
+        }
     }
 
     #[test]
