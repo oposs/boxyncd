@@ -22,7 +22,8 @@ use tokio::sync::Semaphore;
 use crate::box_api::BoxClient;
 use crate::box_api::types::BoxItem;
 use crate::config::{Config, SyncRoot};
-use crate::util::{hash, path as sync_path};
+use crate::util::hash;
+use crate::util::path::{self as sync_path, means_absent};
 use filter::{PathFilter, Side, Verdict};
 
 pub use filter_flow::{FILTER_QUIET, FilterScheduler, confirmed_rules};
@@ -3082,14 +3083,6 @@ fn path_below_root(
     }
     path.push_str(name);
     Ok(Some(path))
-}
-
-/// Whether a stat error means that there is nothing at the path.
-fn means_absent(e: &std::io::Error) -> bool {
-    matches!(
-        e.kind(),
-        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-    )
 }
 
 /// A time in the form every Box call gets it: RFC 3339, UTC, whole seconds. The
@@ -6581,6 +6574,54 @@ mod guard_tests {
         let row = row.unwrap().unwrap();
         assert_eq!(row.remote_sha1.as_deref(), Some("new"));
         assert_eq!(row.local_size, Some(8));
+    }
+
+    /// The place check compares the names of Box with the tracked path.
+    #[tokio::test]
+    async fn events_on_paths_with_umlauts_are_allowed() {
+        let f = MovedFixture::new(true, "123").await;
+        f.delete_locally("d");
+        f.engine.forget_at_and_below(0, "d").await.unwrap();
+        let (mut folder, mut file) = (folder_entry("Büro"), entry("Büro/Tür.txt"));
+        (folder.box_id, file.box_id) = (Some("fd".into()), Some("ft".into()));
+        for row in [folder, file] {
+            state::upsert(&f.engine.pool, &row).await.unwrap();
+        }
+        std::fs::create_dir(f.root.path().join("Büro")).unwrap();
+        std::fs::write(f.root.path().join("Büro/neu für.txt"), b"n").unwrap();
+        f.place_as("fd", "Büro", IN_ROOT);
+        f.place_as("ft", "Tür.txt", IN_D);
+        f.box_lists(vec![("fd", Vec::new())]);
+
+        f.local_change("Büro/Tür.txt").await;
+        assert_eq!(f.writes(), ["delete file ft"]);
+        f.local_change("Büro/neu für.txt").await;
+        assert_eq!(f.writes(), ["upload neu für.txt to fd"]);
+    }
+
+    /// The gap the guide names: a plain resume of a two-way root takes a link
+    /// in the place of a tracked item for the item, the walk does not.
+    #[tokio::test]
+    async fn two_way_resume_accepts_a_folder_replaced_by_a_link() {
+        let f = MovedFixture::new(false, "123").await;
+        let aside = tempfile::tempdir().unwrap();
+        let (d, target) = (f.root.path().join("d"), aside.path().join("d"));
+        std::fs::rename(&d, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &d).unwrap();
+        state::suspend(&f.engine.pool, 0, "empty").await.unwrap();
+        let out = f.engine.resume_root(0).await.unwrap();
+        assert!(matches!(out, super::ResumeOutcome::Resumed));
+
+        let mut t = box_item("file", "t.txt");
+        (t.id, t.sha1) = ("ft".into(), Some("x".into()));
+        f.full_pass(&[("123", vec![box_folder("fd", "d")]), ("fd", vec![t])])
+            .await;
+        let deletes: Vec<_> = f
+            .writes()
+            .into_iter()
+            .filter(|w| w.starts_with("delete"))
+            .collect();
+        assert_eq!(deletes, ["delete file ft", "delete folder fd"]);
     }
 
     /// A web link on Box has the name of a local file without a row. The link

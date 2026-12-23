@@ -93,7 +93,10 @@ everything on Box". Instead it **suspends** that sync root:
   mount point blocks the later mount.
 
 Once suspended, no further deletions are sent to Box. For a root that syncs both
-ways, the two recovery commands below do not delete Box content. For an
+ways, the two recovery commands below do not delete Box content, with one
+exception: `boxyncd resume` accepts a tracked file or folder that was replaced
+by a symbolic link, and the sync after it deletes that item, with the tracked
+files in it, on Box. Replace such links with the real files first. For an
 [upload-only root](configuration.md#upload-only-roots), the sync after every
 `resume` moves Box items inside the rules that do not exist locally to the Box
 trash, for example files added on Box in the meantime. With a `filter_file` it
@@ -134,8 +137,9 @@ an unmounted file system below it are accepted as deleted.
 
 This prints how many tracked files and folders are missing and the first ten
 paths, resumes the root and deletes the missing items that are inside the rules
-on Box. Run `boxyncd resume` first: its refusal shows the same paths and changes
-nothing. The option needs the path or index of the root and is refused:
+on Box. Run `boxyncd resume /share/lib-software` first: while paths are missing, it
+is refused, shows the same paths and changes nothing. When nothing is missing, it
+resumes the root. The option needs the path or index of the root and is refused:
 
 - while the local folder is missing or empty, for example because the share is not mounted
 - while the filter file waits for confirmation
