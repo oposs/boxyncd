@@ -544,7 +544,7 @@ impl SyncEngine {
             db_entries,
             root.direction(),
         ));
-        let actions = keep_unreadable_on_box(root, actions, &unreadable, db_entries);
+        let actions = leave_unreadable_alone(root, actions, &unreadable, db_entries);
         Ok(RootPlan {
             actions,
             local_tree,
@@ -2093,10 +2093,9 @@ impl SyncEngine {
     }
 
     /// Stat a single local file and build a `LocalEntry` (None if it doesn't exist).
-    /// Returns Err on transient failures (e.g. SHA1 I/O error on an existing file)
-    /// so the caller skips this sync attempt instead of treating it as a deletion.
-    /// In an upload-only root that includes every stat error that does not say
-    /// the path is absent.
+    /// Returns Err when the path cannot be read (a SHA1 I/O error, or a stat
+    /// error that does not say the path is absent), so the caller skips this
+    /// sync attempt instead of treating it as a deletion.
     async fn stat_local_entry(
         &self,
         root_index: i64,
@@ -2106,10 +2105,10 @@ impl SyncEngine {
         let full_path = sync_path::local_path(&root.local_path, relative_path, self.charset());
         let meta = match tokio::fs::symlink_metadata(&full_path).await {
             Ok(m) => m,
-            Err(e) if root.is_upload_only() && !means_absent(&e) => {
+            Err(e) if means_absent(&e) => return Ok(None),
+            Err(e) => {
                 return Err(e).with_context(|| format!("Cannot stat {}", full_path.display()));
             }
-            Err(_) => return Ok(None), // truly doesn't exist
         };
 
         if meta.is_symlink() {
@@ -2521,16 +2520,15 @@ impl SyncEngine {
     ) -> Result<bool> {
         let rel = &entry.relative_path;
         let full_path = sync_path::local_path(base_path, rel, self.charset());
-        let upload_only = self.config.sync[entry.sync_root_index as usize].is_upload_only();
         match tokio::fs::symlink_metadata(&full_path).await {
             Ok(_) => {
                 tracing::info!(path = %rel, "kept on Box: it exists locally");
                 return Ok(false);
             }
-            Err(e) if upload_only && !means_absent(&e) => {
+            Err(e) if means_absent(&e) => {}
+            Err(e) => {
                 return Err(e).with_context(|| format!("Cannot stat {}", full_path.display()));
             }
-            Err(_) => {}
         }
         let Some(box_id) = entry.box_id.as_deref() else {
             state::delete_entry(&self.pool, entry.id).await?;
@@ -2539,7 +2537,7 @@ impl SyncEngine {
         // The Box ID comes from the DB, so the item may have been moved to a
         // place outside the root since. A full pass gets here with such an
         // entry too, when an earlier Box call for it failed in that pass.
-        if upload_only {
+        if self.config.sync[entry.sync_root_index as usize].is_upload_only() {
             let is_dir = entry.entry_type == "folder";
             match self
                 .box_item_place(entry.sync_root_index, rel, box_id, is_dir)
@@ -3009,22 +3007,19 @@ fn tracked_below(entries: Vec<SyncEntry>, rel: &str) -> Vec<SyncEntry> {
     below
 }
 
-/// For an upload-only root, drop the actions that would remove an unreadable
-/// local path from Box, and log each such path.
-fn keep_unreadable_on_box(
+/// Drop the actions that would delete or overwrite something at an unreadable
+/// local path, on either side, and log each such path.
+fn leave_unreadable_alone(
     root: &SyncRoot,
     actions: Vec<SyncAction>,
     unreadable: &HashSet<String>,
     db_entries: &[SyncEntry],
 ) -> Vec<SyncAction> {
-    if !root.is_upload_only() {
-        return actions;
-    }
     for path in unreadable {
         tracing::warn!(
             root = %root.local_path.display(),
             path = %path,
-            "cannot read the local path, a copy on Box is kept as it is"
+            "cannot read the local path, it and its copy on Box are left as they are"
         );
     }
     reconciler::keep_unreadable(actions, unreadable, db_entries)
@@ -4522,7 +4517,7 @@ mod guard_tests {
     }
 
     #[tokio::test]
-    async fn upload_root_keeps_unreadable_file_on_box() {
+    async fn unreadable_file_is_kept_on_box() {
         let root = tempfile::tempdir().unwrap();
         let tokens = tempfile::tempdir().unwrap();
         let p = root.path();
@@ -4535,11 +4530,123 @@ mod guard_tests {
         let upload = upload_engine(p, tokens.path(), mem_pool().await);
         let both = targeted_engine(p, tokens.path(), &[], &[], mem_pool().await);
         let tracked = ["d/a.txt", "gone.txt"];
-        assert_eq!(planned_box_deletes(&both, &tracked).await.unwrap(), tracked);
+        for engine in [&upload, &both] {
+            assert_eq!(
+                planned_box_deletes(engine, &tracked).await.unwrap(),
+                ["gone.txt"]
+            );
+        }
+    }
+
+    /// Box changed, added or deleted items at local paths that cannot be
+    /// read: a two-way root touches none of them on either side.
+    #[tokio::test]
+    async fn two_way_pass_leaves_unreadable_paths_alone() {
+        use super::SyncAction;
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let tokens = tempfile::tempdir().unwrap();
+        let p = root.path();
+        for dir in ["d", "listed"] {
+            std::fs::create_dir(p.join(dir)).unwrap();
+        }
+        std::fs::write(p.join("listed/x"), b"x").unwrap();
+        for file in ["d/new.txt", "d/edited.txt", "d/gone-on-box.txt"] {
+            std::fs::write(p.join(file), b"local").unwrap();
+            if !make_unreadable(&p.join(file)) {
+                return;
+            }
+        }
+        // The names in it can be listed, but not what they are.
+        let set_mode = |mode| {
+            std::fs::set_permissions(p.join("listed"), std::fs::Permissions::from_mode(mode))
+                .unwrap();
+        };
+        set_mode(0o444);
+
+        let mut db = vec![
+            folder_entry("d"),
+            entry("d/edited.txt"),
+            entry("d/gone-on-box.txt"),
+            entry("listed/x/below.txt"),
+            entry("deleted.txt"),
+        ];
+        for (id, row) in db.iter_mut().enumerate() {
+            row.id = id as i64;
+        }
+        let on_box = |path: &str| remote_entry(path, "b", "2025-01-01T00:00:00Z");
+        let mut edited = on_box("d/edited.txt");
+        edited.sha1 = Some("changed".into());
+        let remote = vec![
+            on_box("d/new.txt"),
+            edited,
+            on_box("listed/x/below.txt"),
+            on_box("deleted.txt"),
+            on_box("d/other.txt"),
+        ];
+        let engine = targeted_engine(p, tokens.path(), &[], &[], mem_pool().await);
+        let none = super::UnsyncedDirs::new();
+        let plan = engine
+            .plan_root(0, &default_filter(), &db, remote, &none, &[])
+            .await;
+        set_mode(0o755);
         assert_eq!(
-            planned_box_deletes(&upload, &tracked).await.unwrap(),
-            ["gone.txt"]
+            plan.unwrap().actions,
+            [
+                // The folder itself can be read; it is new here.
+                SyncAction::CreateRemoteDir {
+                    relative_path: "listed".into(),
+                    parent_id: String::new(),
+                },
+                SyncAction::Download {
+                    relative_path: "d/other.txt".into(),
+                    box_id: "b".into(),
+                },
+                SyncAction::DeleteRemote {
+                    relative_path: "deleted.txt".into(),
+                    box_id: "b".into(),
+                    etag: None,
+                    is_dir: false,
+                },
+            ]
         );
+    }
+
+    /// Events on a path whose folder cannot be entered, in a two-way root.
+    #[tokio::test]
+    async fn two_way_events_leave_unreadable_paths_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = MovedFixture::new(false, "123").await;
+        f.place("ft", Some(&["0", "123", "fd"]));
+        f.place("fd", IN_ROOT);
+        let folder = f.root.path().join("d");
+        if !make_unreadable(&folder) {
+            return;
+        }
+        let local = f.engine.sync_local_change(0, "d/t.txt").await;
+        let ev = super::RemoteEvent {
+            event_type: "ITEM_TRASH".into(),
+            box_id: Some("ft".into()),
+            name: Some("t.txt".into()),
+            parent_id: Some("fd".into()),
+        };
+        let remote = f.engine.sync_remote_change(0, &ev).await;
+        // A file below a folder that is deleted on Box child by child.
+        let row = state::get_by_path(&f.engine.pool, 0, "d/t.txt")
+            .await
+            .unwrap()
+            .expect("the row must stay");
+        let child = f
+            .engine
+            .delete_remote_entry(f.root.path(), &row, false)
+            .await;
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(local.is_err(), "{local:?}");
+        assert!(remote.is_err(), "{remote:?}");
+        assert!(child.is_err(), "{child:?}");
+        assert_eq!(f.writes(), Vec::<String>::new());
+        assert_eq!(f.tracked().await, ["d", "d/t.txt"]);
     }
 
     /// The Box deletes a pass over root 0 plans when `tracked` files are in
@@ -5414,7 +5521,7 @@ mod guard_tests {
     }
 
     #[tokio::test]
-    async fn upload_root_stat_error_is_not_a_delete() {
+    async fn stat_error_is_not_a_delete() {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let tokens = tempfile::tempdir().unwrap();
@@ -5425,15 +5532,17 @@ mod guard_tests {
         let upload = upload_engine(p, tokens.path(), mem_pool().await);
         let both = targeted_engine(p, tokens.path(), &[], &[], mem_pool().await);
 
-        for absent in ["nope", "file/below"] {
-            assert!(
-                upload.stat_local_entry(0, absent).await.unwrap().is_none(),
-                "{absent}"
-            );
-        }
-        if make_unreadable(&p.join("d")) {
-            assert!(upload.stat_local_entry(0, "d/a.txt").await.is_err());
-            assert!(both.stat_local_entry(0, "d/a.txt").await.unwrap().is_none());
+        let unreadable = make_unreadable(&p.join("d"));
+        for engine in [&upload, &both] {
+            for absent in ["nope", "file/below"] {
+                assert!(
+                    engine.stat_local_entry(0, absent).await.unwrap().is_none(),
+                    "{absent}"
+                );
+            }
+            if unreadable {
+                assert!(engine.stat_local_entry(0, "d/a.txt").await.is_err());
+            }
         }
         std::fs::set_permissions(p.join("d"), std::fs::Permissions::from_mode(0o755)).unwrap();
     }

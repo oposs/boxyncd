@@ -241,9 +241,9 @@ pub fn overlap_conflicts(roots: &[(usize, bool, Vec<String>)]) -> Vec<(usize, us
     conflicts
 }
 
-/// Drop the actions that treat an unreadable local path as deleted: a Box
-/// delete or trash, or the removal of a DB entry, of such a path, of anything below it
-/// and of the folders above it.
+/// Drop the actions that treat an unreadable local path as absent: everything
+/// that deletes or overwrites on either side, and the removal of a DB entry,
+/// at such a path, at anything below it and at the folders above it.
 pub fn keep_unreadable(
     actions: Vec<SyncAction>,
     unreadable: &HashSet<String>,
@@ -252,26 +252,38 @@ pub fn keep_unreadable(
     if unreadable.is_empty() {
         return actions;
     }
+    let affected = |path: &str| touches_unreadable(path, unreadable);
+    actions
+        .into_iter()
+        // No catch-all arm: a new action must be decided here.
+        .filter(|action| match action {
+            SyncAction::DeleteRemote { relative_path, .. }
+            | SyncAction::TrashRemote { relative_path, .. }
+            | SyncAction::UploadVersion { relative_path, .. }
+            | SyncAction::DeleteLocal { relative_path }
+            | SyncAction::CreateLocalDir { relative_path }
+            | SyncAction::Download { relative_path, .. }
+            | SyncAction::Conflict { relative_path, .. } => !affected(relative_path),
+            SyncAction::RemoveDbEntry { entry_id } => !db_entries
+                .iter()
+                .any(|e| e.id == *entry_id && affected(&e.relative_path)),
+            SyncAction::Upload { .. }
+            | SyncAction::CreateRemoteDir { .. }
+            | SyncAction::RecordSynced { .. } => true,
+        })
+        .collect()
+}
+
+/// Whether `path` is one of the `unreadable` paths, lies below one or is a
+/// folder above one.
+pub fn touches_unreadable(path: &str, unreadable: &HashSet<String>) -> bool {
     let below = |path: &str, folder: &str| {
         path.strip_prefix(folder)
             .is_some_and(|rest| rest.starts_with('/'))
     };
-    let affected = |path: &str| {
-        unreadable
-            .iter()
-            .any(|u| u == path || below(path, u) || below(u, path))
-    };
-    actions
-        .into_iter()
-        .filter(|action| match action {
-            SyncAction::DeleteRemote { relative_path, .. }
-            | SyncAction::TrashRemote { relative_path, .. } => !affected(relative_path),
-            SyncAction::RemoveDbEntry { entry_id } => !db_entries
-                .iter()
-                .any(|e| e.id == *entry_id && affected(&e.relative_path)),
-            _ => true,
-        })
-        .collect()
+    unreadable
+        .iter()
+        .any(|u| u == path || below(path, u) || below(u, path))
 }
 
 /// Run the three-way reconciliation algorithm.
@@ -1160,6 +1172,41 @@ mod tests {
         assert_eq!(
             keep_unreadable(actions.clone(), &unreadable(&["d/a.txt"]), &[]),
             actions
+        );
+    }
+
+    #[test]
+    fn keep_unreadable_drops_what_writes_over_the_path() {
+        let paths = ["d", "d/a.txt", "d/a.txt/x", "d/b.txt"];
+        let actions_at = |p: &str| {
+            let relative_path = p.to_string();
+            let box_id = "f1".to_string();
+            [
+                SyncAction::Download {
+                    relative_path: relative_path.clone(),
+                    box_id: box_id.clone(),
+                },
+                SyncAction::Conflict {
+                    relative_path: relative_path.clone(),
+                    box_id: box_id.clone(),
+                },
+                SyncAction::DeleteLocal {
+                    relative_path: relative_path.clone(),
+                },
+                SyncAction::CreateLocalDir {
+                    relative_path: relative_path.clone(),
+                },
+                SyncAction::UploadVersion {
+                    relative_path,
+                    file_id: box_id,
+                    etag: None,
+                },
+            ]
+        };
+        let actions = paths.iter().flat_map(|p| actions_at(p)).collect();
+        assert_eq!(
+            keep_unreadable(actions, &unreadable(&["d/a.txt"]), &[]),
+            actions_at("d/b.txt")
         );
     }
 

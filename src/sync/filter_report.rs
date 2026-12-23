@@ -87,8 +87,8 @@ fn looks_same(l: &LocalEntry, r: &RemoteEntry) -> bool {
 
 /// Sort every file into what a sync would do with it. `local` and `remote`
 /// are already walked with `candidate`; `remote` is `None` when Box could
-/// not be reached. `skipped` and `unreadable` come from the same walks and
-/// only count for an upload-only root.
+/// not be reached. `skipped` and `unreadable` come from the same walks;
+/// `skipped` only counts for an upload-only root.
 pub fn classify(
     local: &[LocalEntry],
     remote: Option<&[RemoteEntry]>,
@@ -187,6 +187,8 @@ pub fn classify(
             }
             (Some(l), None) if known.is_some() => (Kind::DeleteLocally, l.size),
             (Some(l), None) => (Kind::Upload, l.size),
+            // Not absent locally, so a sync does nothing with it.
+            (None, Some(_)) if reconciler::touches_unreadable(path, unreadable) => continue,
             (None, Some(r)) if known.is_some() => (Kind::DeleteOnBox, r.size),
             (None, Some(r)) => (Kind::Download, r.size),
             (None, None) => continue,
@@ -825,6 +827,22 @@ mod tests {
         let remote = [r("a.txt", Some("a"), 5), r("b.txt", Some("b"), 6)];
         let data = classify_upload_only(&[], &remote, &[], &[], &["a.txt"]);
         assert_eq!(data.trash, c(1, 6));
+    }
+
+    #[test]
+    fn classify_two_way_leaves_out_an_unreadable_path() {
+        let remote = [r("d/a.txt", Some("a"), 5), r("b.txt", Some("b"), 6)];
+        let data = classify(
+            &[],
+            Some(&remote),
+            &[],
+            &filter(&[]),
+            Direction::Both,
+            &[],
+            &["d".to_string()].into(),
+        );
+        assert_eq!(data.download, c(1, 6));
+        assert_eq!(data.paths, ["b.txt"]);
     }
 
     #[test]
