@@ -1808,7 +1808,7 @@ impl SyncEngine {
             Ok(false) => {
                 tracing::info!(
                     path = %path,
-                    "nothing changed on Box: the item or its folder was moved there, \
+                    "nothing changed on Box: the item or its folder was moved or renamed there, \
                      the next full sync handles it"
                 );
                 Ok(false)
@@ -1825,8 +1825,8 @@ impl SyncEngine {
         }
     }
 
-    /// Ask Box where an item is now: below the Box folder of the root and in
-    /// the folder tracked for `relative_path`, or not. An error means that Box
+    /// Ask Box where an item is now: below the Box folder of the root, in the
+    /// folder tracked for `relative_path` and under its name, or not. An error means that Box
     /// gave no usable answer.
     async fn box_item_place(
         &self,
@@ -1839,14 +1839,14 @@ impl SyncEngine {
             self.client
                 .get_folder_info(box_id)
                 .await
-                .map(|f| (f.item_status, f.parent, f.path_collection))
+                .map(|f| (f.name, f.item_status, f.parent, f.path_collection))
         } else {
             self.client
                 .get_file(box_id)
                 .await
-                .map(|f| (f.item_status, f.parent, f.path_collection))
+                .map(|f| (f.name, f.item_status, f.parent, f.path_collection))
         };
-        let (status, parent, path) = match answer {
+        let (name, status, parent, path) = match answer {
             Ok(a) => a,
             Err(e) if classify_delete_error(&e) == DeleteFailure::NotFound => {
                 return Ok(BoxItemPlace::Gone);
@@ -1863,7 +1863,11 @@ impl SyncEngine {
         let expected = self
             .resolve_parent_id_from_db(relative_path, root_index)
             .await?;
-        let as_tracked = path.entries.iter().any(|f| f.id == *root_folder)
+        // The tree walk builds paths from the Box names as they are, so an
+        // item renamed in place is not at the tracked path any more.
+        let tracked_name = relative_path.rsplit('/').next().unwrap_or(relative_path);
+        let as_tracked = name == tracked_name
+            && path.entries.iter().any(|f| f.id == *root_folder)
             && expected.is_some_and(|id| id == parent.id);
         Ok(if as_tracked {
             BoxItemPlace::AsTracked
@@ -2536,7 +2540,7 @@ impl SyncEngine {
             {
                 BoxItemPlace::AsTracked => {}
                 BoxItemPlace::Elsewhere => {
-                    tracing::info!(path = %rel, "kept on Box: it was moved there");
+                    tracing::info!(path = %rel, "kept on Box: it was moved or renamed there");
                     return Ok(false);
                 }
                 BoxItemPlace::Gone => {
@@ -2885,7 +2889,8 @@ type CreatedFolders = std::collections::HashMap<String, String>;
 /// Where a Box item is now, compared with where it is tracked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BoxItemPlace {
-    /// In the Box folder of the root, in the folder tracked for its path.
+    /// In the Box folder of the root, in the folder tracked for its path,
+    /// with the name it has there.
     AsTracked,
     Elsewhere,
     /// Deleted or in the Box trash.
@@ -4938,6 +4943,33 @@ mod guard_tests {
         assert_eq!(row("d/t.txt").await.sync_status, "synced");
     }
 
+    /// Items renamed on Box in their folder and then deleted locally.
+    #[tokio::test]
+    async fn local_delete_leaves_a_box_item_renamed_in_place() {
+        let f = MovedFixture::new(true, "123").await;
+        f.place_as("ft", "other.txt", IN_D);
+        f.delete_locally("d/t.txt");
+        f.local_change("d/t.txt").await;
+        assert!(f.writes().is_empty());
+        assert_eq!(f.tracked().await, ["d", "d/t.txt"]);
+
+        // A renamed child of a deleted folder.
+        f.place("fd", IN_ROOT);
+        f.delete_locally("d");
+        f.local_change("d").await;
+        assert_eq!(f.writes(), ["delete folder fd"]);
+        assert_eq!(f.tracked().await, ["d/t.txt"]);
+
+        // The folder itself.
+        let f = MovedFixture::new(true, "123").await;
+        f.place_as("fd", "e", IN_ROOT);
+        f.place("ft", IN_D);
+        f.delete_locally("d");
+        f.local_change("d").await;
+        assert!(f.writes().is_empty());
+        assert_eq!(f.tracked().await, ["d", "d/t.txt"]);
+    }
+
     /// The folder is in its place, a file in it is not, or Box gives no
     /// usable answer about the file.
     #[tokio::test]
@@ -4970,6 +5002,8 @@ mod guard_tests {
         std::fs::write(f.root.path().join("d/y.txt"), b"y").unwrap();
         f.local_change("d/y.txt").await;
         assert_eq!(f.writes(), ["upload y.txt to fd"]);
+        // The stub gives every upload the ID "new".
+        f.place_as("new", "y.txt", IN_D);
         f.delete_locally("d/t.txt");
         f.local_change("d/t.txt").await;
         assert_eq!(f.writes(), ["delete file ft"]);
