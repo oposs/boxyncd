@@ -191,14 +191,15 @@ files (filter file template, filter report, local alert file).
   The rule lives in `evaluate_root_guard` (it gets the direction), so both
   `sync_root` and the event path's `targeted_guard` apply it. Tests cover
   both paths.
-- **Overlapping roots on Box.** At start, boxyncd refuses an upload-only root
-  whose Box folder is the same as, contains, or lies inside the Box folder of
-  any other root. Otherwise one root's files look Box-only to the other: the
+- **Overlapping roots on Box.** In every full pass, boxyncd refuses an
+  upload-only root whose Box folder is the same as, contains, or lies inside
+  the Box folder of any other root. Otherwise one root's files look Box-only to the other: the
   upload-only root trashes them, and a two-way root would then delete its
   local copies. Checked through the Box folder's path (`get_folder_info` must
-  request `path_collection`). The error names both roots. If Box cannot be
-  reached at start, the upload-only root does not sync until the check has
-  passed. (My call.)
+  request `path_collection`). The error names both roots. Folders can be
+  moved on Box, so each full pass checks again; events between two passes use
+  its result. If Box cannot be reached, the upload-only root does not sync
+  until the check has passed, also when an earlier one had passed. (My call.)
 - **Config rules need confirmation.** For an upload-only root with a filter
   file, the confirmation key covers the root's `direction`, its
   `box_folder_id` and its `config.toml` rules as well as the filter-file

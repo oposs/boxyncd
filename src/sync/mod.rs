@@ -90,7 +90,8 @@ pub struct SyncEngine {
     /// looks unmounted; the reason is logged once per root.
     pub(crate) held_filter_files: std::sync::Mutex<std::collections::HashSet<i64>>,
     /// Per upload-only root the roots whose Box folder overlaps its own.
-    /// Without an entry the check has not been made yet.
+    /// Without an entry the check has not been made since the last full pass
+    /// began.
     overlaps: std::sync::Mutex<std::collections::HashMap<i64, Vec<usize>>>,
 }
 
@@ -136,8 +137,9 @@ impl SyncEngine {
     /// of the two the files of the other look deleted locally, so the
     /// upload-only root would trash them.
     ///
-    /// Box is asked once for the folders of all roots. An error means that
-    /// the check could not be made; it is made again on the next call.
+    /// Box is asked once per full pass for the folders of all roots, see
+    /// [`Self::forget_overlaps`]. An error means that the check could not be
+    /// made; it is made again on the next call.
     async fn overlapping_roots(&self, root_index: i64) -> Result<Vec<usize>> {
         let roots = &self.config.sync;
         let index = root_index as usize;
@@ -205,28 +207,11 @@ impl SyncEngine {
         )
     }
 
-    /// Whether the root may sync as far as overlapping Box folders go; the
-    /// log says why not.
-    async fn overlap_check_passed(&self, root_index: i64) -> bool {
-        match self.overlapping_roots(root_index).await {
-            Ok(others) if others.is_empty() => true,
-            Ok(others) => {
-                tracing::error!(
-                    "not syncing: {}. Change the config and restart boxyncd",
-                    self.describe_overlap(root_index, &others)
-                );
-                false
-            }
-            Err(e) => {
-                tracing::warn!(
-                    root = %self.config.sync[root_index as usize].local_path.display(),
-                    error = format!("{e:#}"),
-                    "not syncing yet: cannot check whether the Box folder of this \
-                     upload-only root overlaps the one of another root"
-                );
-                false
-            }
-        }
+    /// Forget what is known about overlapping Box folders. Every full pass
+    /// starts with this, because a folder can be moved on Box at any time;
+    /// events between two passes use what the pass found.
+    fn forget_overlaps(&self) {
+        self.overlaps.lock().unwrap().clear();
     }
 
     /// Dry-run: walk trees, reconcile, and return actions per root without executing.
@@ -289,6 +274,7 @@ impl SyncEngine {
 
     /// Run a full sync cycle of the given sync roots.
     pub async fn run_full_sync_of(&self, roots: &[usize]) -> Result<SyncOutcome> {
+        self.forget_overlaps();
         let mut outcome = SyncOutcome::default();
         for (index, root) in self.config.sync.iter().enumerate() {
             if !roots.contains(&index) {
@@ -380,8 +366,25 @@ impl SyncEngine {
             reconciler::RootGuard::Ok => {}
         }
 
-        if !self.overlap_check_passed(root_index).await {
-            return Ok(SyncOutcome::default());
+        match self.overlapping_roots(root_index).await {
+            Ok(others) if others.is_empty() => {}
+            Ok(others) => {
+                tracing::error!(
+                    "not syncing: {}. Change the config and restart boxyncd, \
+                     or move the folder on Box",
+                    self.describe_overlap(root_index, &others)
+                );
+                return Ok(SyncOutcome::default());
+            }
+            Err(e) => {
+                tracing::warn!(
+                    root = %base_path.display(),
+                    error = format!("{e:#}"),
+                    "not syncing yet: cannot check whether the Box folder of this \
+                     upload-only root overlaps the one of another root"
+                );
+                return Ok(SyncOutcome::default());
+            }
         }
 
         // Ensure local root directory exists — ONLY on first-ever sync. Never
@@ -1630,7 +1633,25 @@ impl SyncEngine {
         };
         let has_content = root_has_content_at(base_path, &local_filter, self.charset()).await;
         match reconciler::evaluate_root_guard(db_count, false, has_content, root.direction()) {
-            reconciler::RootGuard::Ok => Ok(self.overlap_check_passed(root_index).await),
+            // Only the full pass warns: events would fill the log.
+            reconciler::RootGuard::Ok => match self.overlapping_roots(root_index).await {
+                Ok(others) if others.is_empty() => Ok(true),
+                Ok(others) => {
+                    tracing::debug!(
+                        "skipping targeted change: {}",
+                        self.describe_overlap(root_index, &others)
+                    );
+                    Ok(false)
+                }
+                Err(e) => {
+                    tracing::debug!(
+                        root = %base_path.display(),
+                        error = format!("{e:#}"),
+                        "skipping targeted change: cannot check for overlapping Box folders"
+                    );
+                    Ok(false)
+                }
+            },
             reconciler::RootGuard::Wait(reason) => {
                 tracing::error!(
                     root = %base_path.display(),
@@ -2524,8 +2545,10 @@ impl SyncEngine {
         Ok(ResumeReport::Resumed)
     }
 
-    /// Public wrapper to sync a single root by index (used after resume).
+    /// A full pass of a single root by index (used after a resume and after
+    /// a filter confirmation).
     pub async fn sync_one_root(&self, root_index: i64) -> Result<SyncOutcome> {
+        self.forget_overlaps();
         self.sync_root(root_index).await
     }
 }
@@ -3802,7 +3825,11 @@ mod guard_tests {
 
         /// Whether a full pass of root 0 came as far as acting on Box.
         async fn pass_acts(&self) -> bool {
-            self.engine.sync_root(0).await.unwrap();
+            sqlx::query("UPDATE sync_entries SET sync_status = 'synced'")
+                .execute(&self.engine.pool)
+                .await
+                .unwrap();
+            self.engine.run_full_sync().await.unwrap();
             let row = state::get_by_path(&self.engine.pool, 0, "gone.txt")
                 .await
                 .unwrap()
@@ -3836,9 +3863,87 @@ mod guard_tests {
         f.box_paths(&[("5", Some(&["0"])), ("6", Some(&["0"]))]);
         assert!(f.events_act().await);
         assert!(f.pass_acts().await);
-        // Checked once: later passes do not ask Box again.
+        // Events between passes do not ask Box again.
         f.box_paths(&[]);
         assert!(f.events_act().await);
+    }
+
+    #[tokio::test]
+    async fn each_full_pass_checks_overlap_again() {
+        let f = OverlapFixture::new("7").await;
+        let apart: &[(&str, Option<&[&str]>)] = &[("5", Some(&["0"])), ("7", Some(&["0"]))];
+        let nested: &[(&str, Option<&[&str]>)] = &[("5", Some(&["0"])), ("7", Some(&["0", "5"]))];
+        f.box_paths(apart);
+        assert!(f.pass_acts().await);
+        // Moved into the folder of the upload-only root.
+        f.box_paths(nested);
+        assert!(!f.pass_acts().await);
+        assert!(!f.events_act().await);
+        // Moved out again: the next pass notices, not an event.
+        f.box_paths(apart);
+        assert!(!f.events_act().await);
+        assert!(f.pass_acts().await);
+        assert!(f.events_act().await);
+    }
+
+    #[tokio::test]
+    async fn failed_overlap_recheck_drops_the_earlier_ok() {
+        let f = OverlapFixture::new("6").await;
+        f.box_paths(&[("5", Some(&["0"])), ("6", Some(&["0"]))]);
+        assert!(f.pass_acts().await);
+        f.box_paths(&[]);
+        assert!(!f.pass_acts().await);
+        assert!(!f.events_act().await);
+    }
+
+    /// The sync after a filter confirmation or a resume is a full pass too.
+    #[tokio::test]
+    async fn sync_of_one_root_checks_overlap_again() {
+        let f = OverlapFixture::new("7").await;
+        f.box_paths(&[("5", Some(&["0"])), ("7", Some(&["0"]))]);
+        assert!(f.events_act().await);
+        f.box_paths(&[("5", Some(&["0"])), ("7", Some(&["0", "5"]))]);
+        f.engine.sync_one_root(0).await.unwrap();
+        assert!(!f.events_act().await);
+    }
+
+    /// The log lines at level WARN and above that `run` writes.
+    async fn warnings_of(run: impl Future<Output = bool>) -> String {
+        #[derive(Clone, Default)]
+        struct Buffer(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Buffer {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buffer = Buffer::default();
+        let writer = buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        run.await;
+        drop(guard);
+        let bytes = buffer.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_full_passes_warn_about_overlap() {
+        let nested: &[(&str, Option<&[&str]>)] = &[("5", Some(&["0"])), ("7", Some(&["0", "5"]))];
+        for (folders, level) in [(nested, "ERROR"), (&[][..], "WARN")] {
+            let f = OverlapFixture::new("7").await;
+            f.box_paths(folders);
+            assert_eq!(warnings_of(f.events_act()).await, "");
+            let log = warnings_of(f.pass_acts()).await;
+            assert!(log.contains(level) && log.contains("not syncing"), "{log}");
+        }
     }
 
     #[tokio::test]
