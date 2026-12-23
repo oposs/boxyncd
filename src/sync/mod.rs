@@ -534,8 +534,7 @@ impl SyncEngine {
             anyhow::ensure!(
                 !has_content,
                 "local folder is not empty, but reading it found nothing that syncs \
-                 (only symbolic links or special files, or mounted just now?), \
-                 nothing was changed"
+                 (file system mounted just now?), nothing was changed"
             );
             anyhow::bail!(
                 "local folder is empty or missing after reading it \
@@ -3184,8 +3183,36 @@ async fn write_local_alert(
     }
 }
 
+/// Whether the local walk takes an entry of this type: true for a folder,
+/// false for a regular file. `None` for anything else, which never syncs, and
+/// for a type that cannot be read. Such an entry is no sign of a mounted file
+/// system: without other content the root is suspended and nothing is deleted.
+/// Taken as content, it would let every path that is absent next to it be
+/// deleted on Box.
+fn walked_kind(kind: std::io::Result<std::fs::FileType>) -> Option<bool> {
+    let kind = kind.ok()?;
+    (kind.is_dir() || kind.is_file()).then_some(kind.is_dir())
+}
+
+/// Whether `rel` and all folders above it, up to `base_path`, are folders on
+/// the disk and no links to one. False also when that cannot be told.
+async fn is_real_folder(base_path: &Path, rel: &str, charset: sync_path::LegacyCharset) -> bool {
+    let above = rel.match_indices('/').map(|(end, _)| &rel[..end]);
+    for folder in above.chain([rel]) {
+        let full = sync_path::local_path(base_path, folder, charset);
+        if !tokio::fs::symlink_metadata(&full)
+            .await
+            .is_ok_and(|m| m.is_dir())
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Shallow check: does one of the filter's probe folders under `base_path`
-/// hold at least one child the filter allows? A pass-through folder counts: the
+/// hold at least one folder or regular file the filter allows? Links and
+/// special files do not count, as the local walk skips them. A pass-through folder counts: the
 /// probe asks whether the shared folder is there, not whether a file is. A
 /// folder on the way to the filter file that holds only control files does
 /// not count; only such folders are walked. Missing/unreadable dirs count as
@@ -3200,23 +3227,23 @@ async fn root_has_content_at(
         probes.push(String::new());
     }
     for dir in probes {
-        let full = if dir.is_empty() {
-            base_path.to_path_buf()
-        } else {
-            base_path.join(&dir)
-        };
+        if !dir.is_empty() && !is_real_folder(base_path, &dir, charset).await {
+            continue;
+        }
+        let full = sync_path::local_path(base_path, &dir, charset);
         let Ok(mut rd) = tokio::fs::read_dir(&full).await else {
             continue; // missing or unreadable
         };
         while let Ok(Some(entry)) = rd.next_entry().await {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
+            let (name, _) = sync_path::name_to_key(&entry.file_name(), charset);
             let rel = if dir.is_empty() {
-                name.to_string()
+                name
             } else {
                 format!("{dir}/{name}")
             };
-            let is_dir = entry.file_type().await.is_ok_and(|t| t.is_dir());
+            let Some(is_dir) = walked_kind(entry.file_type().await) else {
+                continue;
+            };
             if !filter.allows(&rel, is_dir) {
                 continue;
             }
@@ -3258,12 +3285,10 @@ pub(crate) async fn control_only_folder(
                 Err(_) => return false,
             };
             let path = entry.path();
-            let Ok(meta) = tokio::fs::symlink_metadata(&path).await else {
+            let kind = tokio::fs::symlink_metadata(&path).await;
+            let Some(is_dir) = walked_kind(kind.map(|m| m.file_type())) else {
                 continue;
             };
-            if meta.is_symlink() {
-                continue;
-            }
             let Ok(child) = sync_path::relative_path(base_path, &path, charset) else {
                 return false;
             };
@@ -3271,11 +3296,9 @@ pub(crate) async fn control_only_folder(
                 has_control = true;
                 continue;
             }
-            match filter.verdict(&child, meta.is_dir()) {
+            match filter.verdict(&child, is_dir) {
                 // A folder on the way to the filter file is judged by its content.
-                Verdict::Sync if meta.is_dir() && filter.leads_to_control_file(&child) => {
-                    stack.push(path)
-                }
+                Verdict::Sync if is_dir && filter.leads_to_control_file(&child) => stack.push(path),
                 Verdict::Sync => return false,
                 Verdict::PassThrough => stack.push(path),
                 Verdict::Skip => {}
@@ -3726,6 +3749,61 @@ mod guard_tests {
             .await
             .unwrap();
         assert!(root_has_content_at(dir.path(), &local_filter(&[], &[]), Default::default()).await);
+    }
+
+    /// The local walk enters no folder through a link.
+    #[tokio::test]
+    async fn include_folder_behind_a_link_is_no_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        std::fs::create_dir(other.path().join("b")).unwrap();
+        std::fs::write(other.path().join("b/x.txt"), b"x").unwrap();
+        std::os::unix::fs::symlink(other.path(), dir.path().join("a")).unwrap();
+        let filter = local_filter(&["a/b/**"], &[]);
+        assert!(!root_has_content_at(dir.path(), &filter, Default::default()).await);
+    }
+
+    /// Nor do links and special files next to the filter file count.
+    #[tokio::test]
+    async fn filter_folder_with_only_unsynced_items_is_no_content() {
+        for link in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir(dir.path().join("share")).unwrap();
+            make_unsynced(&dir.path().join("share/left"), link);
+            let mut root = root_cfg(&[], &[]);
+            root.filter_file = Some("share/f.txt".into());
+            let filter = super::PathFilter::new(&root, super::Side::Local);
+            assert!(
+                !root_has_content_at(dir.path(), &filter, Default::default()).await,
+                "link {link}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_type_is_not_walked() {
+        use super::walked_kind;
+        let dir = tempfile::tempdir().unwrap();
+        let kind = |p: &std::path::Path| std::fs::symlink_metadata(p).map(|m| m.file_type());
+        let file = dir.path().join("f");
+        std::fs::write(&file, b"f").unwrap();
+        assert_eq!(walked_kind(kind(dir.path())), Some(true));
+        assert_eq!(walked_kind(kind(&file)), Some(false));
+        let denied = std::io::ErrorKind::PermissionDenied;
+        assert_eq!(walked_kind(Err(denied.into())), None);
+    }
+
+    /// A name that is not valid UTF-8 is matched like in the local walk.
+    #[tokio::test]
+    async fn excluded_legacy_name_is_no_content() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let name = std::ffi::OsStr::from_bytes(b"M\xfcll");
+        std::fs::create_dir(dir.path().join(name)).unwrap();
+        let has_content =
+            async |filter| root_has_content_at(dir.path(), &filter, Default::default()).await;
+        assert!(!has_content(local_filter(&[], &["Müll"])).await);
+        assert!(has_content(local_filter(&[], &[])).await);
     }
 
     use super::reconciler::{RootGuard, evaluate_root_guard};
@@ -5479,13 +5557,78 @@ mod guard_tests {
 
     /// The folder is there, but holds nothing the walk takes.
     #[tokio::test]
-    async fn root_with_only_a_link_says_so() {
+    async fn plan_for_a_root_with_only_a_link_fails() {
         let root = tempfile::tempdir().unwrap();
         let tokens = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink("elsewhere", root.path().join("link")).unwrap();
         let engine = targeted_engine(root.path(), tokens.path(), &[], &[], mem_pool().await);
         let error = planned_box_deletes(&engine, &["a.txt"]).await.unwrap_err();
-        assert!(error.to_string().contains("symbolic links"), "{error}");
+        assert!(error.to_string().contains("empty or missing"), "{error}");
+    }
+
+    /// Put a symbolic link, or else a FIFO, at `path`.
+    fn make_unsynced(path: &Path, link: bool) {
+        if link {
+            std::os::unix::fs::symlink("elsewhere", path).unwrap();
+        } else {
+            let made = std::process::Command::new("mkfifo").arg(path).status();
+            assert!(made.unwrap().success());
+        }
+    }
+
+    /// An empty mount point that holds only what the local walk skips is as
+    /// empty as any other: the root is suspended and nothing goes on Box.
+    #[tokio::test]
+    async fn root_with_only_unsynced_items_is_suspended() {
+        use super::MissingCheck;
+        for (upload_only, link, by_event) in [
+            (true, true, true),
+            (true, true, false),
+            (true, false, true),
+            (true, false, false),
+            (false, true, true),
+            (false, true, false),
+            (false, false, true),
+            (false, false, false),
+        ] {
+            let case = format!("upload-only {upload_only}, link {link}, event {by_event}");
+            let f = MovedFixture::new(upload_only, "123").await;
+            f.delete_locally("keep.txt");
+            f.delete_locally("d");
+            make_unsynced(&f.root.path().join("left"), link);
+            f.place("fd", IN_ROOT);
+            f.place("ft", IN_D);
+            f.box_lists(vec![
+                ("123", vec![box_folder("fd", "d")]),
+                (
+                    "fd",
+                    vec![
+                        serde_json::from_value(serde_json::json!({
+                            "type": "file", "id": "ft", "name": "t.txt", "size": 1, "sha1": "x"
+                        }))
+                        .unwrap(),
+                    ],
+                ),
+            ]);
+            if by_event {
+                f.box_change("ft", "t.txt").await;
+            } else {
+                let _ = f.engine.sync_root(0).await;
+            }
+            assert_eq!(f.writes(), Vec::<String>::new(), "{case}");
+            assert!(
+                state::is_suspended(&f.engine.pool, 0).await.unwrap(),
+                "{case}"
+            );
+            if upload_only {
+                let check = f.engine.check_missing(0).await.unwrap();
+                assert!(
+                    matches!(check, MissingCheck::NoContent(_)),
+                    "{case}: {check:?}"
+                );
+            }
+            assert_eq!(f.tracked().await, ["d", "d/t.txt"], "{case}");
+        }
     }
 
     /// A new folder and a conflict copy, with the root folder empty or gone.
