@@ -3259,8 +3259,8 @@ async fn is_real_folder(base_path: &Path, rel: &str, charset: sync_path::LegacyC
 
 /// Shallow check: does one of the filter's probe folders under `base_path`
 /// hold at least one folder or regular file the filter allows? Links and
-/// special files do not count, as the local walk skips them. A pass-through folder counts: the
-/// probe asks whether the shared folder is there, not whether a file is. A
+/// special files do not count, as the local walk skips them. A pass-through
+/// folder counts: the probe asks whether the shared folder is there, not whether a file is. A
 /// folder on the way to the filter file that holds only control files does
 /// not count; only such folders are walked. Missing/unreadable dirs count as
 /// empty. Otherwise non-recursive so it is cheap to call on every watcher event.
