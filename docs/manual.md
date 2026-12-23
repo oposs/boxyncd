@@ -152,6 +152,7 @@ Each file system needs its own root.
 A former `remote_trash_path` inside `local_path` is an ordinary folder in an upload-only root, and its files are uploaded unless the folder is moved away or an `EXC` line leaves it out.
 
 A local path that cannot be read keeps its copy on Box, and a warning is logged.
+A folder whose content cannot be listed stops each full sync of its root with an error in the log until it can be listed again.
 
 A root does not sync while its Box folder is the same as, contains or lies inside the Box folder of another root, also of a root that syncs both ways.
 Each full sync checks this, so a folder moved on Box is noticed at the next full sync.

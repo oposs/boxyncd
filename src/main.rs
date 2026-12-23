@@ -459,7 +459,9 @@ async fn main() -> Result<()> {
                                 );
                                 pending.local.insert((change.root_index, relative_path));
                                 // The folder may hold its first content now.
-                                if engine.filter_file_is_held(change.root_index as i64) {
+                                if cfg.sync[change.root_index].is_upload_only()
+                                    && engine.filter_file_is_held(change.root_index as i64)
+                                {
                                     mark_filter_roots(
                                         &mut filter_sched,
                                         &cfg,

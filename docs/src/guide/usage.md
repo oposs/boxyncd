@@ -187,7 +187,7 @@ Ten seconds after the filter file was last saved, boxyncd writes the report. It 
 5. The data per top-level folder, the rules as read, the errors and the paths that will be synced (the first 2000).
 6. The key, at the bottom.
 
-If Box cannot be reached, the numbers cover the local side only and the report says so. The report is built again when it is deleted. If the filter file is deleted, boxyncd creates it again, with the confirmed rules and their `CNF` line, or the template when no rules are confirmed. It does not do so while the sync folder holds nothing but boxyncd's own files although boxyncd tracks files in it, as on a mount point whose file system is not mounted; the log then shows `not writing the filter file`.
+If Box cannot be reached, the numbers cover the local side only and the report says so. The report is built again when it is deleted. If the filter file is deleted, boxyncd creates it again, with the confirmed rules and their `CNF` line, or the template when no rules are confirmed. It does not do so while the sync folder holds nothing but boxyncd's own files although boxyncd tracks files in it, as on a mount point whose file system is not mounted; the log then shows `not writing the filter file`. For an [upload-only root](configuration.md#upload-only-roots) the same holds when boxyncd tracks nothing in the folder yet.
 
 ### Confirming
 

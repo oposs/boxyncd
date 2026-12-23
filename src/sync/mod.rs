@@ -520,11 +520,18 @@ impl SyncEngine {
             // write to the DB, and the next pass suspends the root if the
             // folder is still empty.
             let has_content = root_has_content_at(base_path, local_filter, self.charset()).await;
-            anyhow::ensure!(
-                walk_is_trusted(&walk, has_content),
-                "local folder is empty or missing after reading it \
-                 (file system not mounted?), nothing was changed"
-            );
+            if !walk_is_trusted(&walk, has_content) {
+                anyhow::ensure!(
+                    !has_content,
+                    "local folder is not empty, but reading it found nothing that syncs \
+                     (only symbolic links or special files, or mounted just now?), \
+                     nothing was changed"
+                );
+                anyhow::bail!(
+                    "local folder is empty or missing after reading it \
+                     (file system not mounted?), nothing was changed"
+                );
+            }
         }
 
         let LocalWalk {
@@ -1084,6 +1091,10 @@ impl SyncEngine {
                                     .await?;
                             }
                         }
+                        Err(e) if !means_absent(&e) => {
+                            return Err(e)
+                                .with_context(|| format!("Cannot stat {}", full_path.display()));
+                        }
                         Err(_) => {
                             tracing::debug!(path = %relative_path, "already gone locally");
                             if let Some(entry) =
@@ -1103,6 +1114,10 @@ impl SyncEngine {
                             tokio::fs::remove_file(&full_path).await.with_context(|| {
                                 format!("Failed to remove file: {}", full_path.display())
                             })?;
+                        }
+                        Err(e) if !means_absent(&e) => {
+                            return Err(e)
+                                .with_context(|| format!("Cannot stat {}", full_path.display()));
                         }
                         Err(_) => {
                             tracing::debug!(path = %relative_path, "already gone locally");
@@ -1654,7 +1669,8 @@ impl SyncEngine {
                     count = below.len(),
                     "folder removed locally: syncing the tracked entries below it"
                 );
-                // One vanished-root check for the whole folder.
+                // Skips the whole folder in a vanished root. Each Box delete
+                // below checks again.
                 let mut outcome = SyncOutcome::default();
                 if !self.targeted_guard(root_index).await? {
                     return Ok(outcome);
@@ -5266,6 +5282,71 @@ mod guard_tests {
             f.engine.sync_root(0).await.unwrap();
             f.assert_has_the_box_changes().await;
         }
+    }
+
+    /// The folder of a file deleted on Box cannot be entered: whether the file
+    /// is there is unknown, so its row stays and the next pass tries again.
+    #[tokio::test]
+    async fn local_delete_of_an_unreadable_path_keeps_the_row() {
+        use std::os::unix::fs::PermissionsExt;
+        for trash in [None, Some("trash")] {
+            let mut f = MovedFixture::new(false, "123").await;
+            let outside = tempfile::tempdir().unwrap();
+            f.engine.config.sync[0].remote_trash_path = trash.map(|name| outside.path().join(name));
+            let folder = f.root.path().join("d");
+            if !make_unreadable(&folder) {
+                return;
+            }
+            let delete = super::SyncAction::DeleteLocal {
+                relative_path: "d/t.txt".into(),
+            };
+            let out = f
+                .engine
+                .execute_single_action(0, &delete, f.root.path(), None, None)
+                .await;
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(out.is_err(), "{trash:?}: {out:?}");
+            assert_eq!(f.tracked().await, ["d", "d/t.txt"], "{trash:?}");
+
+            // A path that is really gone loses its row.
+            f.delete_locally("d/t.txt");
+            f.engine
+                .execute_single_action(0, &delete, f.root.path(), None, None)
+                .await
+                .unwrap();
+            assert_eq!(f.tracked().await, ["d"], "{trash:?}");
+        }
+    }
+
+    /// A folder was trashed on Box while a file in it cannot be read locally.
+    #[tokio::test]
+    async fn box_folder_trash_event_keeps_an_unreadable_file() {
+        let f = MovedFixture::new(false, "123").await;
+        let file = f.root.path().join("d/t.txt");
+        if !make_unreadable(&file) {
+            return;
+        }
+        let ev = super::RemoteEvent {
+            event_type: "ITEM_TRASH".into(),
+            box_id: Some("fd".into()),
+            name: Some("d".into()),
+            parent_id: Some("123".into()),
+        };
+        f.engine.sync_remote_change(0, &ev).await.unwrap();
+        assert!(file.is_file());
+        assert_eq!(f.tracked().await, ["d", "d/t.txt"]);
+        assert_eq!(f.writes(), Vec::<String>::new());
+    }
+
+    /// The folder is there, but holds nothing the walk takes.
+    #[tokio::test]
+    async fn root_with_only_a_link_says_so() {
+        let root = tempfile::tempdir().unwrap();
+        let tokens = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("elsewhere", root.path().join("link")).unwrap();
+        let engine = targeted_engine(root.path(), tokens.path(), &[], &[], mem_pool().await);
+        let error = planned_box_deletes(&engine, &["a.txt"]).await.unwrap_err();
+        assert!(error.to_string().contains("symbolic links"), "{error}");
     }
 
     /// A new folder and a conflict copy, with the root folder empty or gone.
