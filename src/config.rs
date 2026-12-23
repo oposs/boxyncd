@@ -434,6 +434,39 @@ pub fn sync_root_paths(path: Option<&Path>) -> Result<Vec<PathBuf>> {
     Ok(roots.sync.into_iter().map(|r| r.local_path).collect())
 }
 
+/// Refuse an upload-only root whose `local_path` is the same as, contains or
+/// lies inside the one of a two-way root: the two-way root would write Box
+/// changes into the folder that must not get any.
+fn check_local_overlaps(roots: &[SyncRoot]) -> Result<()> {
+    for upload in roots.iter().filter(|r| r.is_upload_only()) {
+        let upload_path = resolve_existing(&upload.local_path);
+        for both in roots.iter().filter(|r| !r.is_upload_only()) {
+            let both_path = resolve_existing(&both.local_path);
+            // Path::starts_with compares whole path components.
+            if upload_path.starts_with(&both_path) || both_path.starts_with(&upload_path) {
+                anyhow::bail!(
+                    "local_path {} of an upload-only root overlaps local_path {} of a root \
+                     that syncs both ways; Box changes would be written into the upload-only folder",
+                    upload.local_path.display(),
+                    both.local_path.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `path` with the symbolic links in its existing part resolved. The rest,
+/// such as a folder that is not mounted yet, stays as written.
+fn resolve_existing(path: &Path) -> PathBuf {
+    path.ancestors()
+        .find_map(|existing| {
+            let rest = path.strip_prefix(existing).ok()?;
+            Some(std::fs::canonicalize(existing).ok()?.join(rest))
+        })
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
 pub fn load_config(path: Option<&Path>) -> Result<Config> {
     let explicit_path = path.map(Path::to_path_buf);
     let path = match path {
@@ -476,6 +509,7 @@ pub fn load_config(path: Option<&Path>) -> Result<Config> {
     for root in &config.sync {
         root.validate()?;
     }
+    check_local_overlaps(&config.sync)?;
 
     Ok(config)
 }
@@ -489,6 +523,75 @@ mod tests {
     }
 
     use crate::util::rules::{Rule, RuleList};
+
+    /// Check roots given as `(local_path, direction)`.
+    fn overlap_check(roots: &[(&Path, &str)]) -> Result<()> {
+        let roots: Vec<SyncRoot> = roots
+            .iter()
+            .map(|(path, direction)| {
+                let mut r = root(&format!("direction='{direction}'"));
+                r.local_path = path.to_path_buf();
+                r
+            })
+            .collect();
+        check_local_overlaps(&roots)
+    }
+
+    #[test]
+    fn upload_only_folder_must_not_overlap_a_two_way_one() {
+        let share = Path::new("/no-such-dir/share");
+        let lib = Path::new("/no-such-dir/share/lib");
+        for (upload, both) in [
+            (share, share),
+            (share, lib),
+            (lib, share),
+            (share, Path::new("/no-such-dir/./share/")),
+        ] {
+            for roots in [
+                [(upload, "upload"), (both, "both")],
+                [(both, "both"), (upload, "upload")],
+            ] {
+                let err = overlap_check(&roots).unwrap_err().to_string();
+                for path in [upload, both] {
+                    assert!(err.contains(&path.display().to_string()), "{err}");
+                }
+            }
+        }
+        // Not the same folder, although the text starts the same.
+        let sibling = Path::new("/no-such-dir/share2");
+        overlap_check(&[(share, "upload"), (sibling, "both")]).unwrap();
+        // Harmless: neither root writes where the other must not.
+        overlap_check(&[(share, "upload"), (lib, "upload")]).unwrap();
+        overlap_check(&[(share, "both"), (lib, "both")]).unwrap();
+    }
+
+    #[test]
+    fn local_overlap_is_found_through_symbolic_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        let link = dir.path().join("link");
+        std::fs::create_dir_all(real.join("lib")).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        for below in ["lib", "not-there-yet"] {
+            let err = overlap_check(&[(&link.join(below), "upload"), (&real, "both")]);
+            assert!(err.is_err(), "{below}");
+        }
+    }
+
+    #[test]
+    fn load_config_refuses_overlapping_local_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[auth]\nclient_id='a'\nclient_secret='b'\n\
+             [[sync]]\nlocal_path='/no-such-dir/s'\nbox_folder_id='1'\n\
+             [[sync]]\nlocal_path='/no-such-dir/s/l'\nbox_folder_id='2'\ndirection='upload'\n",
+        )
+        .unwrap();
+        let err = load_config(Some(&path)).unwrap_err().to_string();
+        assert!(err.contains("/no-such-dir/s/l"), "{err}");
+    }
 
     #[test]
     fn rules_key_parses_in_order() {
