@@ -206,9 +206,9 @@ files (filter file template, filter report, local alert file).
   the root on Box, a file added to it there would be trashed as "new on Box".
   Before an event changes anything on Box, Box therefore has to confirm the
   place: for a delete, a new version or a time stamp, the item's
-  `path_collection` contains `box_folder_id` and its parent is the folder
-  tracked for the path; for an upload or a new folder, the receiving folder is
-  below `box_folder_id`. The same check runs for each tracked item below a
+  `path_collection` contains `box_folder_id`, its parent is the folder
+  tracked for the path and it still has the tracked name; for an upload or a
+  new folder, the receiving folder is below `box_folder_id`. The same check runs for each tracked item below a
   folder that was deleted locally, there in the full pass too. On a mismatch
   (logged at info) or without a usable answer (logged at warn) nothing changes
   on Box and the DB row stays; the next full pass lists the real tree and
@@ -218,11 +218,24 @@ files (filter file template, filter report, local alert file).
   go on. It is watched after the full sync that finds it with content.
 - **Overlapping local folders (ruling R22).** A config is refused when the
   `local_path` of an upload-only root is the same as, contains or lies inside
-  the one of a two-way root, which would write Box changes into it. Paths are
-  compared by component, with symbolic links resolved.
+  the one of a two-way root, which would write Box changes into it. The same
+  holds for the `remote_trash_path` of a two-way root: files are moved into it,
+  and its cleanup removes empty folders anywhere below it. Paths are compared
+  by component, with symbolic links resolved.
 - **Refused resume (ruling R23).** For an upload-only root the refusal names
-  the first ten missing tracked paths and the total. There is no option that
-  accepts missing files as deleted.
+  the first ten missing tracked paths, the total, and the option below.
+- **Accepting missing files (ruling R24).** `resume --accept-missing <target>`
+  releases a suspended upload-only root whose files were deleted on purpose.
+  It prints the missing paths and clears the suspension; the deletes run in the
+  normal full pass with all its checks. It needs an explicit target, excludes
+  `--from-box`, and is refused for a two-way root, while the folder does not
+  pass the vanished-root gate, while the filter file waits for confirmation,
+  and when a tracked path gives a stat error other than "not found".
+- **Parent folders in a full pass.** An upload takes its Box parent from the
+  listing of the pass or from the folders the pass created, never from the DB:
+  a tracked folder that is not listed was moved out of the root. When it
+  cannot be created again, the uploads below it fail and a later pass sends
+  them.
 - **Config rules need confirmation.** For an upload-only root with a filter
   file, the confirmation key covers the root's `direction`, its
   `box_folder_id` and its `config.toml` rules as well as the filter-file

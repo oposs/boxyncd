@@ -16,6 +16,8 @@ boxyncd - bidirectional Box.com file sync daemon
 
 **boxyncd** **resume** [**--from-box**] [*target*]
 
+**boxyncd** **resume** **--accept-missing** *target*
+
 **boxyncd** **service** **install**|**uninstall**|**status**|**log**
 
 # DESCRIPTION
@@ -44,8 +46,9 @@ When a file system is mounted over an existing empty folder after the start, its
 - `start`: Run the sync daemon in the foreground.
 - `status`: Print the tracked files, the sync roots, their state, errors and the last sync times. A root with a `filter_file` shows `filter: ACTIVE (key …, confirmed …)` or `filter: WAITING for confirmation in <path>`.
 - `sync-now`: Process the filter files, run one full sync of every root and exit.
-- `dry-run`: Check the config, the tokens, the connection to Box and the access to each Box folder, and list the actions a sync would take, without changing anything. Each `del-remote` line names the path of the item. A root that waits for a confirmation of its filter file lists no actions.
+- `dry-run`: Check the config, the tokens, the connection to Box and the access to each Box folder, and list the actions a sync would take, without changing anything. Each `del-remote` line names the path of the item. For a root that waits for a confirmation of its filter file it prints that the root waits and the path of the report, and lists no actions.
 - `resume [--from-box] [target]`: Resume a suspended root, selected by local path or index; without *target*, every suspended root. Without `--from-box` every tracked file must be back locally. With `--from-box` missing files are downloaded again; this is refused while a present file has local edits, and always for an upload-only root. A refusal for missing files in an upload-only root lists the first ten missing paths and the total.
+- `resume --accept-missing <target>`: Resume a suspended upload-only root and take the tracked files that are missing locally for deleted. It prints their number and the first ten paths, and the sync that follows deletes them on Box. It is refused while the local folder is missing or empty, while the filter file waits for confirmation, when a tracked path cannot be read, and for a root that syncs both ways.
 - `service install`: Write a systemd user unit to `~/.config/systemd/user/boxyncd.service` (an SMF manifest on illumos), enable it and start it. The unit carries one `RequiresMountsFor=` line per `local_path`.
 - `service uninstall`: Stop and remove the service.
 - `service status`: Show the state of the service.
@@ -95,6 +98,7 @@ Each `[[sync]]` block is one sync root.
 
 A root with `direction = "upload"` does not accept `remote_trash_path`.
 Its `local_path` must not be the same as, contain or lie inside the `local_path` of a root that syncs both ways; symbolic links are resolved.
+The same applies to the `remote_trash_path` of a root that syncs both ways.
 
 The lines of `rules` are read from top to bottom; the last line that matches a path decides whether it syncs.
 A path no line matches does not sync.
@@ -120,7 +124,7 @@ A Box item inside the rules at the path of a local symbolic link is moved to the
 
 Changes to files in synced folders are handled when Box reports them.
 New folders, renames, moves, web links and items outside the rules wait for the next full sync.
-A change to an item that was moved on Box, or to the content of a folder that was moved out of the folder of the root, also waits for it.
+A change to an item that was moved or renamed on Box, or to the content of a folder that was moved out of the folder of the root, also waits for it.
 The same holds while Box does not tell where the item is.
 
 With a `filter_file`, every Box item that the `rules` and the filter file leave out is moved to the Box trash, even when it exists locally; a folder left out as a whole goes in one step.
@@ -137,6 +141,7 @@ With a `filter_file`, the root syncs nothing until the key is confirmed.
 A change of `direction`, `box_folder_id` or the `rules` of the root needs a new confirmation.
 
 A local folder that is empty or missing suspends a root that has synced before.
+`resume --accept-missing` releases it when files were deleted on purpose.
 A root that has never synced waits, logs an error and changes nothing on Box.
 `dry-run` reports `FAIL` for a missing folder; for an empty one it reports `FAIL` in the preview, or `SUSPENDED` once the root is suspended.
 

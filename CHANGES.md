@@ -4,8 +4,9 @@
 
 ### New
 
-- A `[[sync]]` root can set `direction = "upload"`: the local folder is the master, and boxyncd never changes or deletes a local file because of Box. Changes made on Box are undone: an edited or deleted file is uploaded again, and anything inside the rules that exists only on Box is moved to the Box trash, also on the first sync. Such a root does not sync while its Box folder is the same as, contains or lies inside the Box folder of another root, and boxyncd refuses a config in which its `local_path` overlaps in the same way with that of a two-way root.
+- A `[[sync]]` root can set `direction = "upload"`: the local folder is the master, and boxyncd never changes or deletes a local file because of Box. Changes made on Box are undone: an edited or deleted file is uploaded again, and anything inside the rules that exists only on Box is moved to the Box trash, also on the first sync. Such a root does not sync while its Box folder is the same as, contains or lies inside the Box folder of another root, and boxyncd refuses a config in which its `local_path` overlaps in the same way with the `local_path` or `remote_trash_path` of a two-way root.
 - An upload-only root with a `filter_file` also moves the Box items that the rules leave out to the Box trash. It syncs nothing until the key from the report is added as the `CNF` line, and a change of `direction`, `box_folder_id` or the `config.toml` rules needs a new key.
+- `boxyncd resume --accept-missing <path>` resumes a suspended upload-only root whose files were deleted on purpose. It prints how many files are missing and the first ten, and the sync that follows deletes them on Box. It is refused while the local folder is missing or empty, for example on an unmounted share.
 
 ### Changed
 
@@ -13,6 +14,8 @@
 
 ### Fixed
 
+- `boxyncd dry-run` before the first sync showed `Sync preview:  FAIL (Failed to fetch sync entries … no such table: sync_entries)` for a `[[sync]]` root. It now lists the actions of the first sync.
+- `boxyncd dry-run` showed `up to date` for a `[[sync]]` root that waits for the confirmation of its `filter_file` and syncs nothing. It now says that the root waits and shows the path of the report.
 - `boxyncd start` ended with `Failed to watch root` after the first sync when the local folder of one `[[sync]]` root was missing, so no root synced. It now logs `local folder is missing` and syncs the other roots. The folder is watched once a full sync finds it with content.
 - A delete on Box that failed did not show in `boxyncd status`. It is now listed under `Recent errors`.
 - `boxyncd status` showed `filter: ACTIVE` for a confirmation that no longer counts, such as one made by an older version, while the folder did not sync. It now shows `filter: WAITING for confirmation`, and the filter report says `NOT ACTIVE (waiting for confirmation)`.

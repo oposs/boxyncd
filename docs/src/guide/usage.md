@@ -61,6 +61,7 @@ Validates your setup without making any changes. In the preview, `del-remote` li
 - Tests Box API connectivity (calls `/users/me`)
 - Checks access to each configured Box folder
 - Previews what sync actions would be taken (walks both trees and runs the reconciler read-only)
+- For a root that waits for a confirmation of its filter file, prints that it waits and the path of the report
 
 Exits with code 0 if everything passes and there is nothing to sync (or only shows pending actions), or code 1 if any check fails.
 
@@ -91,9 +92,9 @@ everything on Box". Instead it **suspends** that sync root:
   boxyncd never re-creates a missing folder: a folder created on an unmounted
   mount point blocks the later mount.
 
-Once suspended, no further deletions are sent to Box, and neither recovery
-command below can delete Box content — you always get to choose how to
-recover.
+Once suspended, no further deletions are sent to Box. The two recovery
+commands below cannot delete Box content. Only `resume --accept-missing`, for
+upload-only roots, does.
 
 To recover, restore the folder and run one of:
 
@@ -107,12 +108,29 @@ boxyncd resume --from-box   # re-download everything from Box instead
 still missing. For an upload-only root the refusal lists the first ten missing
 paths and the total.
 
-An [upload-only root](configuration.md#upload-only-roots) knows only `boxyncd resume`; `resume --from-box` is refused, because such a root never takes files from Box. A new upload-only root whose folder is empty or missing is not suspended: it waits.
+For an [upload-only root](configuration.md#upload-only-roots) `resume --from-box` is refused, because such a root never takes files from Box. A new upload-only root whose folder is empty or missing is not suspended: it waits.
 
 `boxyncd resume --from-box` is for when the local copy is gone or incomplete
 and you'd rather boxyncd re-download it from Box. It's refused if a file that
 *is* present locally has been modified since the last sync, so you don't
 accidentally overwrite local edits — resolve those first, then retry.
+
+If files of an upload-only root were deleted locally on purpose, accept them as
+deleted:
+
+```bash
+boxyncd resume --accept-missing /share/lib-software
+```
+
+This prints how many tracked files are missing and the first ten paths, resumes
+the root and deletes the missing files on Box. Run `boxyncd resume` first: its
+refusal shows the same paths and changes nothing. The option needs the path or
+index of the root and is refused:
+
+- while the local folder is missing or empty, for example because the share is not mounted
+- while the filter file waits for confirmation
+- when a tracked path cannot be read
+- for a root that syncs both ways, where `resume --from-box` is the way
 
 You can target a specific root by path or index (`boxyncd resume <path>`);
 omit it to resume all suspended roots at once.
