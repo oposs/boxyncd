@@ -899,12 +899,22 @@ impl SyncEngine {
             .collect();
 
         let mut outcome = SyncOutcome::default();
+        let mut created = self.config.sync[root_index as usize]
+            .is_upload_only()
+            .then(CreatedFolders::new);
 
         for action in actions {
             let _permit = self.semaphore.acquire().await?;
 
             match self
-                .execute_action(action, root_index, base_path, &remote_by_path, local_tree)
+                .execute_action(
+                    action,
+                    root_index,
+                    base_path,
+                    &remote_by_path,
+                    local_tree,
+                    created.as_mut(),
+                )
                 .await
             {
                 Ok(action_outcome) => outcome.merge(action_outcome),
@@ -924,6 +934,8 @@ impl SyncEngine {
     }
 
     /// Execute a single sync action, returning whether remote was modified.
+    /// `created` is set in a full pass of an upload-only root only, see
+    /// [`Self::resolve_parent_id`].
     async fn execute_action(
         &self,
         action: &SyncAction,
@@ -931,6 +943,7 @@ impl SyncEngine {
         base_path: &Path,
         remote_by_path: &std::collections::HashMap<&str, &RemoteEntry>,
         local_tree: &[LocalEntry],
+        created: Option<&mut CreatedFolders>,
     ) -> Result<SyncOutcome> {
         let root = &self.config.sync[root_index as usize];
         if reconciler::refuses_local_write(root.direction(), action) {
@@ -977,8 +990,13 @@ impl SyncEngine {
             } => {
                 // Resolve parent ID: if empty, look it up from the remote tree
                 let resolved_parent = if parent_id.is_empty() {
-                    self.resolve_parent_id(relative_path, root_index, remote_by_path)
-                        .await?
+                    self.resolve_parent_id(
+                        relative_path,
+                        root_index,
+                        remote_by_path,
+                        created.as_deref(),
+                    )
+                    .await?
                 } else {
                     parent_id.clone()
                 };
@@ -1173,8 +1191,13 @@ impl SyncEngine {
                 let dir_name = relative_path.rsplit('/').next().unwrap_or(relative_path);
 
                 let resolved_parent = if parent_id.is_empty() {
-                    self.resolve_parent_id(relative_path, root_index, remote_by_path)
-                        .await?
+                    self.resolve_parent_id(
+                        relative_path,
+                        root_index,
+                        remote_by_path,
+                        created.as_deref(),
+                    )
+                    .await?
                 } else {
                     parent_id.clone()
                 };
@@ -1184,6 +1207,9 @@ impl SyncEngine {
                     .client
                     .create_folder(dir_name, &resolved_parent)
                     .await?;
+                if let Some(created) = created {
+                    created.insert(relative_path.clone(), folder.id.clone());
+                }
 
                 let entry = SyncEntry {
                     id: 0,
@@ -1398,11 +1424,18 @@ impl SyncEngine {
     ///
     /// Looks up the parent directory in the remote tree or DB.
     /// For root-level files, returns the sync root's box_folder_id.
+    ///
+    /// With `created`, the folders a full pass of an upload-only root has
+    /// created so far, the DB does not count: the folder tracked there was
+    /// moved out of the root on Box when the pass did not list it, and
+    /// uploads into it would land outside the root. The item then fails, and
+    /// a later pass sends it once its folder exists.
     async fn resolve_parent_id(
         &self,
         relative_path: &str,
         root_index: i64,
         remote_by_path: &std::collections::HashMap<&str, &RemoteEntry>,
+        created: Option<&CreatedFolders>,
     ) -> Result<String> {
         // If the file is at root level (no '/'), use the sync root folder ID
         let parent_rel = match relative_path.rsplit_once('/') {
@@ -1415,6 +1448,12 @@ impl SyncEngine {
         // Check remote tree first
         if let Some(remote) = remote_by_path.get(parent_rel) {
             return Ok(remote.box_id.clone());
+        }
+
+        if let Some(created) = created {
+            return created.get(parent_rel).cloned().with_context(|| {
+                format!("folder {parent_rel} is not on Box and was not created in this pass")
+            });
         }
 
         // Check DB
@@ -2560,7 +2599,14 @@ impl SyncEngine {
         let local_vec: Vec<LocalEntry> = local.cloned().into_iter().collect();
 
         match self
-            .execute_action(action, root_index, base_path, &remote_by_path, &local_vec)
+            .execute_action(
+                action,
+                root_index,
+                base_path,
+                &remote_by_path,
+                &local_vec,
+                None,
+            )
             .await
         {
             Ok(action_outcome) => outcome.merge(action_outcome),
@@ -2832,6 +2878,9 @@ fn cached_sha1(
         None
     }
 }
+
+/// Box folders created in a full pass: their IDs by relative path.
+type CreatedFolders = std::collections::HashMap<String, String>;
 
 /// Where a Box item is now, compared with where it is tracked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4709,8 +4758,18 @@ mod guard_tests {
         /// folders `above`, outermost first; `None` for an answer without a
         /// path. A file has the content of the last sync.
         fn place(&self, id: &str, above: Option<&[&str]>) {
+            let name = match id {
+                "fd" => "d",
+                "ft" => "t.txt",
+                other => &format!("{other}.txt"),
+            };
+            self.place_as(id, name, above);
+        }
+
+        /// Like `place`, for an item with this name on Box.
+        fn place_as(&self, id: &str, name: &str, above: Option<&[&str]>) {
             let mut info = serde_json::json!({
-                "id": id, "name": "n", "size": 1, "sha1": "x", "item_status": "active"
+                "id": id, "name": name, "size": 1, "sha1": "x", "item_status": "active"
             });
             if let Some(above) = above {
                 let entries: Vec<_> = above.iter().map(|a| serde_json::json!({"id": a})).collect();
@@ -4842,6 +4901,41 @@ mod guard_tests {
         f.full_pass(&[("123", vec![])]).await;
         assert_eq!(f.writes(), ["upload keep.txt to 123"]);
         assert_eq!(f.tracked().await, ["keep.txt"]);
+    }
+
+    /// The folder was moved out and Box refuses to create it again: nothing
+    /// may go into the moved one, whose ID is still in the DB.
+    #[tokio::test]
+    async fn full_pass_sends_nothing_into_a_box_folder_moved_out_of_the_root() {
+        let f = MovedFixture::new(true, "123").await;
+        std::fs::create_dir_all(f.root.path().join("d/p")).unwrap();
+        std::fs::write(f.root.path().join("d/p/new.txt"), b"n").unwrap();
+        let refused = &f.engine.client.test_refused_folders;
+        refused.lock().unwrap().push("d".into());
+        f.full_pass(&[("123", vec![])]).await;
+        assert_eq!(f.writes(), ["upload keep.txt to 123"]);
+        let row = async |path: &str| {
+            state::get_by_path(&f.engine.pool, 0, path)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(row("d/t.txt").await.sync_status, "error");
+
+        refused.lock().unwrap().clear();
+        f.full_pass(&[("123", vec![])]).await;
+        let writes = f.writes();
+        for write in [
+            "create folder d in 123",
+            "create folder p in new-d",
+            "upload t.txt to new-d",
+            "upload new.txt to new-p",
+        ] {
+            assert!(writes.iter().any(|w| w == write), "no {write}: {writes:?}");
+        }
+        assert!(!writes.iter().any(|w| w.ends_with(" fd")), "{writes:?}");
+        assert_eq!(row("d").await.box_id.as_deref(), Some("new-d"));
+        assert_eq!(row("d/t.txt").await.sync_status, "synced");
     }
 
     /// The folder is in its place, a file in it is not, or Box gives no
@@ -5325,7 +5419,7 @@ mod guard_tests {
         let tokens = tempfile::tempdir().unwrap();
         let engine = targeted_engine(root.path(), tokens.path(), &["*"], &[], mem_pool().await);
         let got = engine
-            .resolve_parent_id("top.txt", 0, &std::collections::HashMap::new())
+            .resolve_parent_id("top.txt", 0, &std::collections::HashMap::new(), None)
             .await
             .unwrap();
         assert_eq!(got, "123");
@@ -5506,7 +5600,7 @@ mod guard_tests {
         // "fd" was deleted on Box. The parent is created anew on Box; offline
         // that Box call is what fails.
         let err = engine
-            .resolve_parent_id("d/t.txt", 0, &std::collections::HashMap::new())
+            .resolve_parent_id("d/t.txt", 0, &std::collections::HashMap::new(), None)
             .await
             .expect_err("the parent must be created on Box, not resolved to \"fd\"");
         assert!(

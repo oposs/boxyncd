@@ -59,6 +59,16 @@ impl BoxClient {
     /// Create a new folder.
     pub async fn create_folder(&self, name: &str, parent_id: &str) -> Result<BoxFolder> {
         #[cfg(test)]
+        if self
+            .test_refused_folders
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|n| n == name)
+        {
+            anyhow::bail!("test: Box refuses the folder {name}");
+        }
+        #[cfg(test)]
         if self.test_write(format!("create folder {name} in {parent_id}")) {
             return Ok(serde_json::from_value(
                 serde_json::json!({"id": format!("new-{name}"), "name": name}),

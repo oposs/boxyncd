@@ -32,6 +32,9 @@ pub struct BoxClient {
     /// With a list here, calls that change Box succeed and are only listed.
     #[cfg(test)]
     pub(crate) test_writes: std::sync::Mutex<Option<Vec<String>>>,
+    /// Folder names that a test makes `create_folder` fail for.
+    #[cfg(test)]
+    pub(crate) test_refused_folders: std::sync::Mutex<Vec<String>>,
 }
 
 impl BoxClient {
@@ -55,6 +58,8 @@ impl BoxClient {
             test_reads: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
             test_writes: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            test_refused_folders: std::sync::Mutex::new(Vec::new()),
         }
     }
 
