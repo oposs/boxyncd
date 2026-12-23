@@ -143,7 +143,6 @@ impl SyncEngine {
         let mut results = Vec::new();
         for (index, root) in self.config.sync.iter().enumerate() {
             let root_index = index as i64;
-            let base_path = &root.local_path;
 
             let result = async {
                 let (RootFilter::Ready(local_filter), RootFilter::Ready(remote_filter)) = (
@@ -153,44 +152,20 @@ impl SyncEngine {
                     return Ok(Vec::new());
                 };
 
-                // 1. Walk the remote tree
-                let (mut remote_tree, remote_unsynced) = self
+                let (remote_tree, remote_unsynced) = self
                     .walk_remote_tree(&root.box_folder_id, "", &remote_filter)
                     .await?;
-
-                // 2. Load DB baseline
                 let db_entries = state::get_all_for_root(&self.pool, root_index).await?;
-                let db_by_path: std::collections::HashMap<&str, &SyncEntry> = db_entries
-                    .iter()
-                    .map(|e| (e.relative_path.as_str(), e))
-                    .collect();
-
-                // 3. Walk the local tree
-                let LocalWalk {
-                    entries: mut local_tree,
-                    unsynced: local_unsynced,
-                    unreadable,
-                } = self
-                    .walk_local_tree(base_path, &local_filter, &db_by_path, true)
+                let plan = self
+                    .plan_root(
+                        root_index,
+                        &local_filter,
+                        &db_entries,
+                        remote_tree,
+                        &remote_unsynced,
+                    )
                     .await?;
-                local_filter.prune_pass_through(&mut local_tree, &mut remote_tree);
-                reconciler::prune_unsynced_only_dirs(
-                    &mut local_tree,
-                    &mut remote_tree,
-                    &db_entries,
-                    &local_unsynced,
-                    &remote_unsynced,
-                );
-
-                // 4. Reconcile (no execution)
-                let actions =
-                    reconciler::reconcile(&local_tree, &remote_tree, &db_entries, root.direction());
-                Ok(keep_unreadable_on_box(
-                    root,
-                    actions,
-                    &unreadable,
-                    &db_entries,
-                ))
+                Ok(plan.actions)
             }
             .await;
 
@@ -309,52 +284,37 @@ impl SyncEngine {
 
         // 1. Walk the remote tree
         tracing::debug!("walking remote tree");
-        let (mut remote_tree, remote_unsynced) = self
+        let (remote_tree, remote_unsynced) = self
             .walk_remote_tree(&root.box_folder_id, "", &remote_filter)
             .await?;
         tracing::debug!(count = remote_tree.len(), "remote entries found");
 
-        // 2. DB baseline already loaded above.
+        // 2. Walk the local tree and reconcile; the DB baseline is loaded above.
         tracing::debug!(count = db_entries.len(), "DB entries loaded");
-        let db_by_path: std::collections::HashMap<&str, &SyncEntry> = db_entries
-            .iter()
-            .map(|e| (e.relative_path.as_str(), e))
-            .collect();
-
-        // 3. Walk the local tree (skips SHA1 for files unchanged since last sync)
-        tracing::debug!("walking local tree");
-        let LocalWalk {
-            entries: mut local_tree,
-            unsynced: local_unsynced,
-            unreadable,
+        let RootPlan {
+            actions,
+            local_tree,
+            remote_tree,
         } = self
-            .walk_local_tree(base_path, &local_filter, &db_by_path, true)
+            .plan_root(
+                root_index,
+                &local_filter,
+                &db_entries,
+                remote_tree,
+                &remote_unsynced,
+            )
             .await?;
-        local_filter.prune_pass_through(&mut local_tree, &mut remote_tree);
-        reconciler::prune_unsynced_only_dirs(
-            &mut local_tree,
-            &mut remote_tree,
-            &db_entries,
-            &local_unsynced,
-            &remote_unsynced,
-        );
-        tracing::debug!(count = local_tree.len(), "local entries found");
-
-        // 4. Reconcile
-        let actions =
-            reconciler::reconcile(&local_tree, &remote_tree, &db_entries, root.direction());
-        let actions = keep_unreadable_on_box(root, actions, &unreadable, &db_entries);
         let mut outcome = if actions.is_empty() {
             tracing::info!("everything in sync");
             SyncOutcome::default()
         } else {
             tracing::info!(count = actions.len(), "actions to execute");
-            // 5. Execute actions
+            // 3. Execute actions
             self.execute_actions(root_index, &actions, base_path, &remote_tree, &local_tree)
                 .await?
         };
 
-        // 6. Fixup timestamps for already-synced files whose local mtime
+        // 4. Fixup timestamps for already-synced files whose local mtime
         //    doesn't match Box's content_modified_at (e.g. files synced
         //    before timestamp preservation was added).
         let fixup = self
@@ -369,6 +329,66 @@ impl SyncEngine {
         outcome.merge(fixup);
 
         Ok(outcome)
+    }
+
+    /// Walk the local tree of a root and work out what a pass has to do, from
+    /// the listed Box tree and the DB baseline. An upload-only root whose
+    /// local folder went away since the first check is an error, so nothing
+    /// is executed.
+    async fn plan_root(
+        &self,
+        root_index: i64,
+        local_filter: &PathFilter,
+        db_entries: &[SyncEntry],
+        mut remote_tree: Vec<RemoteEntry>,
+        remote_unsynced: &UnsyncedDirs,
+    ) -> Result<RootPlan> {
+        let root = &self.config.sync[root_index as usize];
+        let base_path = &root.local_path;
+        let db_by_path: std::collections::HashMap<&str, &SyncEntry> = db_entries
+            .iter()
+            .map(|e| (e.relative_path.as_str(), e))
+            .collect();
+
+        // Skips SHA1 for files unchanged since last sync.
+        tracing::debug!("walking local tree");
+        let walk = self
+            .walk_local_tree(base_path, local_filter, &db_by_path, true)
+            .await?;
+        if root.is_upload_only() {
+            // Listing Box takes time: the share may have been unmounted since
+            // the check before it, and its files would look deleted.
+            let has_content = root_has_content_at(base_path, local_filter, self.charset()).await;
+            anyhow::ensure!(
+                walk_is_trusted(&walk, has_content),
+                "local folder of an upload-only root is empty or missing after reading it \
+                 (file system not mounted?), nothing was changed on Box"
+            );
+        }
+
+        let LocalWalk {
+            entries: mut local_tree,
+            unsynced: local_unsynced,
+            unreadable,
+        } = walk;
+        local_filter.prune_pass_through(&mut local_tree, &mut remote_tree);
+        reconciler::prune_unsynced_only_dirs(
+            &mut local_tree,
+            &mut remote_tree,
+            db_entries,
+            &local_unsynced,
+            remote_unsynced,
+        );
+        tracing::debug!(count = local_tree.len(), "local entries found");
+
+        let actions =
+            reconciler::reconcile(&local_tree, &remote_tree, db_entries, root.direction());
+        let actions = keep_unreadable_on_box(root, actions, &unreadable, db_entries);
+        Ok(RootPlan {
+            actions,
+            local_tree,
+            remote_tree,
+        })
     }
 
     /// Fix up timestamps for already-synced files where the local mtime doesn't
@@ -2145,12 +2165,20 @@ impl SyncEngine {
         let base_path = &root.local_path;
         let now = chrono::Utc::now().to_rfc3339();
         let cli = self.config.cli_prefix();
-        // An upload-only root never takes anything from Box.
-        let from_box = if root.is_upload_only() {
-            String::new()
+        // An upload-only root never takes anything from Box, so it has one way
+        // to recover and needs no letters.
+        let how_to_fix = if root.is_upload_only() {
+            format!(
+                "\x20 Restore the folder so it contains ALL its files, then:\n\
+                 \x20     {cli} resume\n\
+                 \x20 (refused unless every file boxyncd tracks is present.)\n\n"
+            )
         } else {
             format!(
-                "\x20 B) If the local copy is gone or incomplete and you want Box\n\
+                "\x20 A) Restore the folder so it contains ALL its files, then:\n\
+                 \x20        {cli} resume\n\
+                 \x20    (refused unless every file boxyncd tracks is present.)\n\n\
+                 \x20 B) If the local copy is gone or incomplete and you want Box\n\
                  \x20    to restore what's missing:\n\
                  \x20        {cli} resume --from-box\n\
                  \x20    (re-downloads missing files from Box, keeps any extra\n\
@@ -2171,10 +2199,7 @@ impl SyncEngine {
              \x20 * the folder was deleted / moved / renamed, or\n\
              \x20 * a disk or network mount is not mounted.\n\n\
              HOW TO FIX\n\
-             \x20 A) Restore the folder so it contains ALL its files, then:\n\
-             \x20        {cli} resume\n\
-             \x20    (refused unless every file boxyncd tracks is present.)\n\n\
-             {from_box}\
+             {how_to_fix}\
              Reason: {reason}\n\
              Paused at {now}.\n\
              ============================================================\n",
@@ -2643,6 +2668,21 @@ pub(crate) struct LocalWalk {
     unsynced: UnsyncedDirs,
     /// Paths that exist but could not be read.
     unreadable: HashSet<String>,
+}
+
+/// Whether the walk of an upload-only root may lead to Box deletes: it found
+/// something, and the folder still has content (`has_content`, probed after
+/// the walk). The first catches an unmount before the walk, the second one
+/// during it.
+fn walk_is_trusted(walk: &LocalWalk, has_content: bool) -> bool {
+    has_content && !(walk.entries.is_empty() && walk.unreadable.is_empty())
+}
+
+/// What a pass over a root has to do, with the trees it was worked out from.
+struct RootPlan {
+    actions: Vec<SyncAction>,
+    local_tree: Vec<LocalEntry>,
+    remote_tree: Vec<RemoteEntry>,
 }
 
 /// One listed remote folder.
@@ -3518,43 +3558,92 @@ mod guard_tests {
         if !make_unreadable(&p.join("d/a.txt")) {
             return;
         }
-        let engine = upload_engine(p, tokens.path(), mem_pool().await);
-        let walk = engine
-            .walk_local_tree(
-                p,
-                &default_filter(),
-                &std::collections::HashMap::new(),
-                true,
-            )
-            .await
-            .unwrap();
+        let upload = upload_engine(p, tokens.path(), mem_pool().await);
+        let both = targeted_engine(p, tokens.path(), &[], &[], mem_pool().await);
+        let tracked = ["d/a.txt", "gone.txt"];
+        assert_eq!(planned_box_deletes(&both, &tracked).await.unwrap(), tracked);
         assert_eq!(
-            walk.unreadable.iter().collect::<Vec<_>>(),
-            ["d/a.txt"],
-            "only the unreadable file is reported"
+            planned_box_deletes(&upload, &tracked).await.unwrap(),
+            ["gone.txt"]
+        );
+    }
+
+    /// The Box deletes a pass over root 0 plans when `tracked` files are in
+    /// the DB and on Box.
+    async fn planned_box_deletes(
+        engine: &SyncEngine,
+        tracked: &[&str],
+    ) -> anyhow::Result<Vec<String>> {
+        let db: Vec<SyncEntry> = tracked.iter().map(|p| entry(p)).collect();
+        let remote = tracked
+            .iter()
+            .map(|p| remote_entry(p, "b", "2025-01-01T00:00:00Z"))
+            .collect();
+        let none = super::UnsyncedDirs::new();
+        let plan = engine
+            .plan_root(0, &default_filter(), &db, remote, &none)
+            .await?;
+        Ok(plan
+            .actions
+            .into_iter()
+            .filter_map(|a| match a {
+                super::SyncAction::DeleteRemote { relative_path, .. } => Some(relative_path),
+                _ => None,
+            })
+            .collect())
+    }
+
+    /// The share was unmounted while Box was listed: the first check passed,
+    /// the walk sees the empty mount point.
+    #[tokio::test]
+    async fn upload_root_unmounted_during_a_pass_plans_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let tokens = tempfile::tempdir().unwrap();
+        let pool = mem_pool().await;
+        let upload = upload_engine(root.path(), tokens.path(), pool.clone());
+        let both = targeted_engine(root.path(), tokens.path(), &[], &[], mem_pool().await);
+
+        let plan = planned_box_deletes(&upload, &["a.txt"]).await;
+        assert!(plan.is_err(), "planned {plan:?}");
+        assert!(!state::is_suspended(&pool, 0).await.unwrap());
+        assert_eq!(
+            planned_box_deletes(&both, &["a.txt"]).await.unwrap(),
+            ["a.txt"]
         );
 
-        let time = "2025-01-01T00:00:00Z";
-        let remote = [
-            remote_entry("d/a.txt", "b1", time),
-            remote_entry("gone.txt", "b2", time),
-        ];
-        let db = [entry("d/a.txt"), entry("gone.txt")];
-        let deleted_on_box = |root: &crate::config::SyncRoot| -> Vec<String> {
-            let actions =
-                super::reconciler::reconcile(&walk.entries, &remote, &db, root.direction());
-            super::keep_unreadable_on_box(root, actions, &walk.unreadable, &db)
-                .into_iter()
-                .filter_map(|a| match a {
-                    super::SyncAction::DeleteRemote { relative_path, .. } => Some(relative_path),
-                    _ => None,
-                })
-                .collect()
+        // With another file there, a missing one was really deleted.
+        std::fs::write(root.path().join("b.txt"), b"b").unwrap();
+        assert_eq!(
+            planned_box_deletes(&upload, &["a.txt"]).await.unwrap(),
+            ["a.txt"]
+        );
+    }
+
+    #[test]
+    fn walk_is_trusted_only_with_content_during_and_after() {
+        use super::{LocalWalk, walk_is_trusted};
+        let empty = LocalWalk::default();
+        let unreadable_only = LocalWalk {
+            unreadable: ["a.txt".to_string()].into(),
+            ..Default::default()
         };
-        let mut r = root_cfg(&[], &[]);
-        assert_eq!(deleted_on_box(&r), ["d/a.txt", "gone.txt"]);
-        r.direction_raw = Some("upload".into());
-        assert_eq!(deleted_on_box(&r), ["gone.txt"]);
+        let found = LocalWalk {
+            entries: vec![super::LocalEntry {
+                relative_path: "a.txt".into(),
+                is_dir: false,
+                sha1: None,
+                size: 1,
+                modified_at: String::new(),
+            }],
+            ..Default::default()
+        };
+        assert!(walk_is_trusted(&found, true));
+        assert!(walk_is_trusted(&unreadable_only, true));
+        // Unmounted during the walk.
+        assert!(!walk_is_trusted(&found, false));
+        // Unmounted before the walk, mounted again after it.
+        assert!(!walk_is_trusted(&empty, true));
+        assert!(!walk_is_trusted(&empty, false));
     }
 
     #[tokio::test]
@@ -3644,6 +3733,10 @@ mod guard_tests {
         let text = std::fs::read_to_string(root.path().join(ALERT_FILENAME)).unwrap();
         assert!(text.contains("boxyncd resume\n"), "{text}");
         assert!(!text.contains("--from-box"), "{text}");
+        assert!(
+            !text.contains("A) "),
+            "a single option has no letter: {text}"
+        );
     }
 
     #[tokio::test]
