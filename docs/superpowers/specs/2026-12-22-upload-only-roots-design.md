@@ -46,9 +46,10 @@ boxyncd undoes any change made on Box.
 4. Box paths that the rules (`config.toml` `rules` and the filter file) leave
    out are moved to the Box trash too. Reason: the Box user is a Viewer and
    cannot clean up after narrowing the filter.
-5. A change to the `config.toml` rules of an upload-only root needs a new
-   confirmation, like a filter-file change (see Safety). Without a filter
-   file, an upload-only root does not trash Box paths outside the rules.
+5. A change to the `config.toml` rules, the Box folder or the direction of an
+   upload-only root needs a new confirmation, like a filter-file change (see
+   Safety). Without a filter file, an upload-only root does not trash Box
+   paths outside the rules.
 
 ## Approaches
 

@@ -53,10 +53,10 @@ Runs a single full sync cycle and exits. It processes the filter files of the ro
 boxyncd dry-run
 ```
 
-Validates your setup without making any changes:
+Validates your setup without making any changes. In the preview, `del-remote` lines name the path of the item that would be deleted or moved to the trash on Box:
 
 - Parses and validates the config file
-- Checks that each sync root's local directory exists and is writable
+- Checks that each sync root's local directory exists and is writable (for an upload-only root: readable)
 - Verifies the auth token can be loaded
 - Tests Box API connectivity (calls `/users/me`)
 - Checks access to each configured Box folder
@@ -105,6 +105,8 @@ boxyncd resume --from-box   # re-download everything from Box instead
 `boxyncd resume` is for when you've put every tracked file back locally
 (e.g. restored from a backup or trash). It's refused if any tracked file is
 still missing.
+
+An [upload-only root](configuration.md#upload-only-roots) knows only `boxyncd resume`; `resume --from-box` is refused, because such a root never takes files from Box. A new upload-only root whose folder is empty or missing is not suspended: it waits.
 
 `boxyncd resume --from-box` is for when the local copy is gone or incomplete
 and you'd rather boxyncd re-download it from Box. It's refused if a file that
@@ -164,13 +166,32 @@ If Box cannot be reached, the numbers cover the local side only and the report s
 2. Read the report. If the numbers are what you want, copy the line `CNF <key>` from its bottom into the filter file and save.
 3. The rules take effect and the root syncs at once.
 
-A key works only for the exact `INC` and `EXC` lines it was made for and for this `local_path`. It counts only if it comes from the latest report and the `CNF` line was added after that report was written. A key from a report older than 7 days is refused. The key stays the same for the same rules, so the report tells you to delete the `CNF` line, save, wait for the new report and add the line again. While the file has errors or an unconfirmed change, boxyncd keeps working with the last confirmed rules.
+A key works only for the exact `INC` and `EXC` lines it was made for and for this `local_path` (in an upload-only folder also for the settings named below). It counts only if it comes from the latest report and the `CNF` line was added after that report was written. A key from a report older than 7 days is refused. The key stays the same for the same rules, so the report tells you to delete the `CNF` line, save, wait for the new report and add the line again. While the file has errors or an unconfirmed change, boxyncd keeps working with the last confirmed rules.
 
 ### What stops syncing
 
 A path that the rules leave out is not synced any more. Nothing is deleted on Box or on this computer, and both copies stay where they are. Changing the rules to include the path again syncs it again.
 
+In an [upload-only root](configuration.md#upload-only-roots) this is different, see below.
+
+### Upload-only folders
+
+When the administrator has set `direction = "upload"` for the folder, the local folder is the master: nothing that happens on Box changes it. **The rules then decide what stays on Box.**
+
+- Every Box file and folder that the rules leave out is moved to the Box trash, even when the same file is in the local folder. The local file is not touched.
+- A file or folder that exists only on Box is moved to the Box trash, whatever the rules say about it.
+- This starts when the new rules are confirmed. While a changed file waits for confirmation, the last confirmed rules stay in use.
+- With a rule such as `INC DAK`, which matches at any depth, unrelated Box folders stay as empty folders. `INC /DAK` selects only the `DAK` at the top and avoids that.
+
+The report of such a folder shows under `Files on Box that are missing here or that the rules leave out:` how many files and bytes `Will be moved to the Box trash`, in total and per top-level folder. Check these numbers before you add the `CNF` line. It shows no downloads and no deletions on this computer.
+
+If Box cannot be reached, the report has no key. A `CNF` line that is in the file at that time never counts: delete it, save, wait for the report with the key, and add its `CNF` line.
+
+The key of such a folder also changes when the administrator changes the direction, the Box folder or the rules in the configuration. The folder then stops syncing until the new key is added.
+
 ## How Sync Works
+
+This section describes a root that syncs in both directions. For `direction = "upload"` see [Upload-only roots](configuration.md#upload-only-roots).
 
 boxyncd uses a **three-way merge** algorithm:
 
