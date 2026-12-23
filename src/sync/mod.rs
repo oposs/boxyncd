@@ -351,12 +351,13 @@ impl SyncEngine {
 
         // --- Vanished-root safety gate (runs BEFORE any create_dir_all) ---
         let db_entries = state::get_all_for_root(&self.pool, root_index).await?;
-        let db_count = db_entries
-            .iter()
-            .filter(|e| row_expects_content(e, &local_filter))
-            .count() as u64;
         let already_suspended = state::is_suspended(&self.pool, root_index).await?;
         let has_content = root_has_content_at(base_path, &local_filter, self.charset()).await;
+        let filter_folders = filter_folders_on_disk(base_path, &local_filter, self.charset()).await;
+        let db_count = db_entries
+            .iter()
+            .filter(|e| row_expects_content(e, &filter_folders))
+            .count() as u64;
 
         match reconciler::evaluate_root_guard(
             db_count,
@@ -420,9 +421,10 @@ impl SyncEngine {
         }
 
         // Ensure local root directory exists — ONLY on first-ever sync. Never
-        // recreate a vanished root that was synced before (guard handled that),
-        // and never create an upload-only root: Box has nothing to put there.
-        if db_count == 0 && !root.is_upload_only() {
+        // recreate a root with any row, also one that the guard does not count
+        // or that is in the local trash, and never create an upload-only root:
+        // Box has nothing to put there.
+        if !root.is_upload_only() && !state::has_rows(&self.pool, root_index).await? {
             tokio::fs::create_dir_all(base_path)
                 .await
                 .with_context(|| format!("Failed to create sync root: {}", base_path.display()))?;
@@ -468,6 +470,7 @@ impl SyncEngine {
                 charset: self.charset(),
                 // Files that are not tracked yet get their rows in this pass.
                 expects_content: AtomicBool::new(db_count > 0 || has_content),
+                filter_folders,
                 leaving: local_deletes(&actions),
             };
             self.execute_actions(root_index, &actions, &probe, &remote_tree, &local_tree)
@@ -522,9 +525,10 @@ impl SyncEngine {
         // sync fills an empty folder.
         let has_content = root_has_content_at(base_path, local_filter, self.charset()).await;
         let trusted = walk_is_trusted(&walk, has_content);
+        let filter_folders = filter_folders_on_disk(base_path, local_filter, self.charset()).await;
         let expects_content = db_entries
             .iter()
-            .any(|e| row_expects_content(e, local_filter));
+            .any(|e| row_expects_content(e, &filter_folders));
         if !trusted && (root.is_upload_only() || expects_content) {
             // Listing Box takes time: the share may have been unmounted since
             // the check before it, and its files would look deleted. An error
@@ -1750,8 +1754,24 @@ impl SyncEngine {
         else {
             return Ok(false);
         };
-        let db_count = count_expecting_content(&self.pool, root_index, &local_filter).await?;
         let has_content = root_has_content_at(base_path, &local_filter, self.charset()).await;
+        let filter_folders = filter_folders_on_disk(base_path, &local_filter, self.charset()).await;
+        let db_count = count_expecting_content(&self.pool, root_index, &filter_folders).await?;
+        // A download would create the folder. The full pass creates it for a
+        // root without any row only, and then does the first sync.
+        if !has_content
+            && db_count == 0
+            && !tokio::fs::metadata(base_path)
+                .await
+                .is_ok_and(|m| m.is_dir())
+            && state::has_rows(&self.pool, root_index).await?
+        {
+            tracing::debug!(
+                root = %base_path.display(),
+                "skipping targeted change: the local folder is missing"
+            );
+            return Ok(false);
+        }
         match reconciler::evaluate_root_guard(db_count, false, has_content, root.direction()) {
             // Only the full pass warns: events would fill the log.
             reconciler::RootGuard::Ok => match self.overlapping_roots(root_index).await {
@@ -2696,14 +2716,15 @@ impl SyncEngine {
             leaving.extend(below.into_iter().map(|e| e.relative_path));
             leaving.insert(relative_path.clone());
         }
+        let has_content = root_has_content_at(base_path, &filter, self.charset()).await;
+        let filter_folders = filter_folders_on_disk(base_path, &filter, self.charset()).await;
+        let tracked = count_expecting_content(&self.pool, root_index, &filter_folders).await?;
         let probe = RootProbe {
             base_path,
             filter: &filter,
             charset: self.charset(),
-            expects_content: AtomicBool::new(
-                count_expecting_content(&self.pool, root_index, &filter).await? > 0
-                    || root_has_content_at(base_path, &filter, self.charset()).await,
-            ),
+            expects_content: AtomicBool::new(has_content || tracked > 0),
+            filter_folders,
             leaving,
         };
         let _permit = self.semaphore.acquire().await?;
@@ -2915,9 +2936,11 @@ impl SyncEngine {
 
         // After the look at the files: a share unmounted meanwhile shows here.
         let has_content = root_has_content_at(&root.local_path, &filter, self.charset()).await;
+        let filter_folders =
+            filter_folders_on_disk(&root.local_path, &filter, self.charset()).await;
         let tracked = entries
             .iter()
-            .filter(|e| row_expects_content(e, &filter))
+            .filter(|e| row_expects_content(e, &filter_folders))
             .count() as u64;
         Ok(
             match reconciler::evaluate_root_guard(tracked, false, has_content, root.direction()) {
@@ -3412,11 +3435,33 @@ pub(crate) struct LocalWalk {
     unreadable: HashSet<String>,
 }
 
+/// The folders on the way to the filter file that are on the disk now, as real
+/// folders. One that cannot be checked is left out, so that its row keeps an
+/// empty root suspended.
+///
+/// To be asked after [`root_has_content_at`]: with the folder unmounted before
+/// that, both answers then agree that nothing is there.
+pub(crate) async fn filter_folders_on_disk(
+    base_path: &Path,
+    filter: &PathFilter,
+    charset: sync_path::LegacyCharset,
+) -> HashSet<String> {
+    let mut found = HashSet::new();
+    for folder in filter.control_folders() {
+        if is_real_folder(base_path, folder, charset).await {
+            found.insert(folder.to_string());
+        }
+    }
+    found
+}
+
 /// Whether a row shows that its root had content, which must still be there.
-/// Not so the row of a folder on the way to the filter file: such a folder with
-/// control files only is no content on the disk either ([`root_has_content_at`]).
-fn row_expects_content(row: &SyncEntry, filter: &PathFilter) -> bool {
-    row.entry_type != "folder" || !filter.leads_to_control_file(&row.relative_path)
+/// Not so the row of a folder in `filter_folders`
+/// ([`filter_folders_on_disk`]): with control files only it is no content on
+/// the disk either ([`root_has_content_at`]). While that folder is missing, its
+/// row counts, as the file system of the root may not be mounted.
+fn row_expects_content(row: &SyncEntry, filter_folders: &HashSet<String>) -> bool {
+    row.entry_type != "folder" || !filter_folders.contains(&row.relative_path)
 }
 
 /// How many rows of a root expect content. Every check for a vanished root
@@ -3424,13 +3469,13 @@ fn row_expects_content(row: &SyncEntry, filter: &PathFilter) -> bool {
 async fn count_expecting_content(
     pool: &SqlitePool,
     root_index: i64,
-    filter: &PathFilter,
+    filter_folders: &HashSet<String>,
 ) -> Result<u64> {
     let mut count = state::count_for_root(pool, root_index).await?;
-    for folder in filter.control_folders() {
+    for folder in filter_folders {
         if let Some(row) = state::get_by_path(pool, root_index, folder).await?
             && row.trashed_at.is_none()
-            && !row_expects_content(&row, filter)
+            && !row_expects_content(&row, filter_folders)
         {
             count = count.saturating_sub(1);
         }
@@ -3457,13 +3502,21 @@ struct RootProbe<'a> {
     /// Not so while the first sync of a root has not put anything into an
     /// empty folder yet.
     expects_content: AtomicBool,
+    /// The folders on the way to the filter file that were on the disk at the
+    /// start. When one is gone, so is the file system, also in a root that
+    /// holds nothing else.
+    filter_folders: HashSet<String>,
     /// Tracked paths that the pass or event deletes locally.
     leaving: HashSet<String>,
 }
 
 impl RootProbe<'_> {
     async fn check(&self) -> std::result::Result<(), RootVanished> {
-        if self.expects_content.load(Ordering::Relaxed) && !self.has_content().await {
+        if self.has_content().await {
+            return Ok(());
+        }
+        let left = filter_folders_on_disk(self.base_path, self.filter, self.charset).await;
+        if self.expects_content.load(Ordering::Relaxed) || !self.filter_folders.is_subset(&left) {
             return Err(RootVanished);
         }
         Ok(())
@@ -3482,9 +3535,11 @@ impl RootProbe<'_> {
         if self.has_content().await {
             return Ok(());
         }
+        let filter_folders =
+            filter_folders_on_disk(self.base_path, self.filter, self.charset).await;
         let rows = state::get_all_for_root(pool, root_index).await?;
         if rows.iter().any(|e| {
-            row_expects_content(e, self.filter) && !self.leaving.contains(&e.relative_path)
+            row_expects_content(e, &filter_folders) && !self.leaving.contains(&e.relative_path)
         }) {
             return Err(RootVanished.into());
         }
@@ -3786,6 +3841,39 @@ mod guard_tests {
                 "link {link}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn only_real_filter_folders_are_on_disk() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        let mut root = root_cfg(&[], &[]);
+        root.filter_file = Some("a/b/f.txt".into());
+        let filter = super::PathFilter::new(&root, super::Side::Local);
+        let found = async || {
+            let found = super::filter_folders_on_disk(p, &filter, Default::default()).await;
+            let mut found: Vec<String> = found.into_iter().collect();
+            found.sort();
+            found
+        };
+        assert_eq!(found().await, Vec::<String>::new());
+        std::fs::create_dir_all(p.join("a/b")).unwrap();
+        assert_eq!(found().await, ["a", "a/b"]);
+
+        // Whether it is there cannot be told.
+        let set_mode = |mode| {
+            std::fs::set_permissions(p.join("a"), std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_mode(0o000);
+        if std::fs::read_dir(p.join("a")).is_err() {
+            assert_eq!(found().await, ["a"]);
+        }
+        set_mode(0o755);
+
+        std::fs::rename(p.join("a"), p.join("other")).unwrap();
+        std::os::unix::fs::symlink("other", p.join("a")).unwrap();
+        assert_eq!(found().await, Vec::<String>::new());
     }
 
     #[test]
@@ -4382,6 +4470,7 @@ mod guard_tests {
             filter: &filter,
             charset: engine.charset(),
             expects_content: true.into(),
+            filter_folders: Default::default(),
             leaving: Default::default(),
         };
         let out = engine
@@ -5885,6 +5974,7 @@ mod guard_tests {
             filter: &filter,
             charset: f.engine.charset(),
             expects_content: true.into(),
+            filter_folders: Default::default(),
             leaving: super::local_deletes(&actions),
         };
         f.engine
@@ -6235,6 +6325,120 @@ mod guard_tests {
                 f.engine.sync_root(0).await.unwrap();
             }
             assert_eq!(f.box_writes(), Vec::<String>::new(), "by event: {by_event}");
+        }
+    }
+
+    impl FilterInShare {
+        /// Box has the new file "share/y.txt"; a pass or an event finds it.
+        async fn y_appears_on_box(&self, by_event: bool) -> anyhow::Result<()> {
+            self.box_share_holds(&["y.txt"]);
+            if by_event {
+                let ev = super::RemoteEvent {
+                    event_type: "ITEM_UPLOAD".into(),
+                    box_id: Some("y.txt".into()),
+                    name: Some("y.txt".into()),
+                    parent_id: Some("fs".into()),
+                };
+                self.engine.sync_remote_change(0, &ev).await.map(|_| ())
+            } else {
+                self.engine.sync_root(0).await.map(|_| ())
+            }
+        }
+    }
+
+    /// The root tracks only the folder of its filter file, and its file system
+    /// is not mounted: the mount point is empty, holds only what does not
+    /// sync, or is missing. A file written there would later make the mounted
+    /// share look as if the others were deleted.
+    #[tokio::test]
+    async fn unmounted_root_with_only_the_filter_folder_is_suspended() {
+        for state_of_root in ["empty", "link", "excluded", "missing"] {
+            for by_event in [false, true] {
+                let case = format!("{state_of_root}, by event: {by_event}");
+                let mut f = FilterInShare::new().await;
+                f.engine.config.sync[0].exclude = vec!["*.tmp".into()];
+                let p = f.root.path();
+                let key = super::filter::root_rules_key(
+                    &f.engine.config.sync[0],
+                    &super::filter::FilterRules::from_normalized("INC *"),
+                );
+                state::confirm_filter(&f.engine.pool, 0, "INC *", &key, "2026-12-14T00:00:00Z")
+                    .await
+                    .unwrap();
+                f.downloads_work(true);
+                std::fs::remove_dir_all(p.join("share")).unwrap();
+                match state_of_root {
+                    "link" => make_unsynced(&p.join("left"), true),
+                    "excluded" => std::fs::write(p.join("left.tmp"), b"x").unwrap(),
+                    "missing" => std::fs::remove_dir(p).unwrap(),
+                    _ => {}
+                }
+                let before = p.exists().then(|| names_in(p));
+
+                f.engine.prepare_filters().await.unwrap();
+                f.y_appears_on_box(by_event).await.unwrap();
+                assert!(f.suspended().await, "{case}");
+                assert_eq!(p.exists().then(|| names_in(p)), before, "{case}");
+                assert_eq!(f.box_writes(), Vec::<String>::new(), "{case}");
+                if !p.exists() {
+                    std::fs::create_dir(p).unwrap();
+                }
+            }
+        }
+    }
+
+    /// The same root loses its file system while a file is downloaded.
+    #[tokio::test]
+    async fn root_with_only_the_filter_folder_unmounted_during_a_download() {
+        for by_event in [false, true] {
+            let f = FilterInShare::new().await;
+            let aside = tempfile::tempdir().unwrap();
+            let share = Share {
+                root: f.root.path().to_path_buf(),
+                aside: aside.path().to_path_buf(),
+            };
+            let in_hook = share.clone();
+            *f.engine.client.test_content.lock().unwrap() = Some(Box::new(move |_| {
+                in_hook.unmount();
+                b"x".to_vec()
+            }));
+            let out = f.y_appears_on_box(by_event).await;
+            assert!(out.is_err(), "by event: {by_event}");
+            share.mount();
+        }
+    }
+
+    /// All tracked files are in the local trash, and the folder is missing.
+    #[tokio::test]
+    async fn missing_root_with_only_trashed_rows_is_not_created() {
+        for by_event in [false, true] {
+            let f = MovedFixture::new(false, "123").await;
+            for row in state::get_all_for_root(&f.engine.pool, 0).await.unwrap() {
+                state::mark_trashed(&f.engine.pool, row.id, "/trash/x")
+                    .await
+                    .unwrap();
+            }
+            f.place_as("a", "a.txt", IN_ROOT);
+            *f.engine.client.test_content.lock().unwrap() =
+                Some(Box::new(|_| b"from box".to_vec()));
+            std::fs::remove_dir_all(f.root.path()).unwrap();
+            if by_event {
+                let ev = super::RemoteEvent {
+                    event_type: "ITEM_UPLOAD".into(),
+                    box_id: Some("a".into()),
+                    name: Some("a.txt".into()),
+                    parent_id: Some("123".into()),
+                };
+                let _ = f.engine.sync_remote_change(0, &ev).await;
+            } else {
+                let mut a = box_item("file", "a.txt");
+                a.id = "a".into();
+                f.box_lists(vec![("123", vec![a])]);
+                assert!(f.engine.sync_root(0).await.is_err());
+            }
+            let created = f.root.path().exists();
+            std::fs::create_dir_all(f.root.path()).unwrap();
+            assert!(!created, "by event: {by_event}");
         }
     }
 
@@ -7389,6 +7593,7 @@ mod guard_tests {
             filter: &filter,
             charset: engine.charset(),
             expects_content: true.into(),
+            filter_folders: Default::default(),
             leaving: rows.into_iter().map(|e| e.relative_path).collect(),
         };
         engine.delete_local_dir(0, &probe, "d").await

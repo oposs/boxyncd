@@ -98,6 +98,15 @@ pub async fn count_for_root(pool: &SqlitePool, root_index: i64) -> Result<u64> {
     Ok(n as u64)
 }
 
+/// Whether a root has any row, also of an item in the local trash.
+pub async fn has_rows(pool: &SqlitePool, root_index: i64) -> Result<bool> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sync_entries WHERE sync_root_index = ?)")
+        .bind(root_index)
+        .fetch_one(pool)
+        .await
+        .context("Failed to look for sync entries")
+}
+
 /// Look up a sync entry by (root_index, relative_path).
 pub async fn get_by_path(
     pool: &SqlitePool,

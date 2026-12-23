@@ -15,7 +15,7 @@ use super::filter_report::{self, ReportData, ReportInput, ReportStatus};
 use super::state::{self, FilterState};
 use super::{
     RootFilter, SyncEngine, SyncEntry, control_only_folder, count_expecting_content,
-    root_has_content_at, trashes_outside_rules,
+    filter_folders_on_disk, root_has_content_at, trashes_outside_rules,
 };
 use crate::config::{Direction, SyncRoot};
 
@@ -137,10 +137,18 @@ impl SyncEngine {
         // same holds while it tracks nothing. A new two-way root may well be
         // empty and needs the template to start.
         let control = PathFilter::new(root, Side::Local);
-        let tracks_files = count_expecting_content(&self.pool, root_index, &control).await? > 0;
-        if (tracks_files || root.is_upload_only())
-            && !holds_more_than_control_files(&root.local_path, &control, self.charset()).await
-        {
+        // With tracked files the vanished-root guard has to see content: once
+        // the folder of the filter file is there, its row no longer counts.
+        let has_content = root_has_content_at(&root.local_path, &control, self.charset()).await;
+        let present = filter_folders_on_disk(&root.local_path, &control, self.charset()).await;
+        let tracks_files = count_expecting_content(&self.pool, root_index, &present).await? > 0;
+        let empty = if tracks_files {
+            !has_content
+        } else {
+            root.is_upload_only()
+                && !holds_more_than_control_files(&root.local_path, &control, self.charset()).await
+        };
+        if empty {
             if self
                 .held_filter_files
                 .lock()
