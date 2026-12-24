@@ -2,6 +2,8 @@ fn main() {
     let date = build_date();
     println!("cargo:rustc-env=BUILD_DATE={date}");
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
+    // sqlx::migrate! does not make cargo notice a new file.
+    println!("cargo:rerun-if-changed=migrations");
 
     // Load .env file for dev builds (credentials for Box API).
     // Environment variables (e.g. from CI secrets) take precedence.

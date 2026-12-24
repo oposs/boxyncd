@@ -287,7 +287,7 @@ impl SyncEngine {
                     .await?;
                 let mut db_entries = state::get_all_for_root(&self.pool, root_index).await?;
                 // A dry-run opens the database without migrating it.
-                let stale = state::conflict_copies_to_migrate(&self.pool).await?;
+                let stale = state::conflict_rows_to_migrate(&self.pool).await?;
                 db_entries.retain(|e| !stale.contains(&e.id));
                 let plan = self
                     .plan_root(
@@ -1451,16 +1451,23 @@ impl SyncEngine {
                     );
                 }
 
-                // Also record the local version as it was listed: an edit made
-                // since then is found as a change of it.
+                // The Box version in the copy becomes the baseline of both
+                // sides, so the local version counts as an edit of it: the next
+                // look uploads it, or finds a new conflict when Box changed
+                // again. Recorded as synced, a later Box version would replace
+                // it although it is nowhere on Box.
                 let local_path = sync_path::local_path(base_path, relative_path, self.charset());
                 if let Some(local) = listed()
                     && local_path.exists()
                 {
-                    // The version in the copy, which can be newer than the
-                    // listed one: taken for a change on Box, it would replace
-                    // the local file.
                     let remote = copy.remote;
+                    // A folder has no content to upload.
+                    let baseline = if local.is_dir {
+                        None
+                    } else {
+                        copy.written.sha1
+                    };
+                    let pending = local.is_dir || local.sha1 != baseline;
                     let entry = SyncEntry {
                         id: 0,
                         sync_root_index: root_index,
@@ -1468,15 +1475,15 @@ impl SyncEngine {
                         box_parent_id: remote.parent.map(|p| p.id),
                         entry_type: "file".into(),
                         relative_path: relative_path.clone(),
-                        local_sha1: local.sha1.clone(),
+                        local_sha1: baseline,
                         remote_sha1: remote.sha1,
                         remote_etag: remote.etag,
                         remote_version_id: remote.file_version.map(|v| v.id),
                         remote_modified_at: remote.content_modified_at.or(remote.modified_at),
-                        local_modified_at: Some(local.modified_at.clone()),
-                        local_size: Some(local.size as i64),
-                        sync_status: "conflict".into(),
-                        last_sync_at: local.seen.as_ref().map(|s| s.known_at.to_rfc3339()),
+                        local_modified_at: None,
+                        local_size: None,
+                        sync_status: if pending { "conflict" } else { "synced" }.into(),
+                        last_sync_at: Some(observed::NEVER_SEEN.into()),
                         last_error: None,
                         retry_count: 0,
                         trashed_at: None,
@@ -8318,7 +8325,32 @@ mod guard_tests {
         /// A full pass; the changes it makes on Box.
         async fn pass(&self, copy: Option<&str>) -> Vec<String> {
             self.f.full_pass(&self.listing(copy)).await;
-            self.f.writes()
+            self.sent()
+        }
+
+        /// The changes on Box since the last call, which then has them.
+        fn sent(&self) -> Vec<String> {
+            let writes = self.f.writes();
+            if writes.contains(&"upload version ft".to_string()) {
+                let mut files = self.f.engine.client.test_files.lock().unwrap();
+                files.as_mut().unwrap().get_mut("ft").unwrap().sha1 = Some("sent".into());
+            }
+            writes
+        }
+
+        async fn row(&self) -> SyncEntry {
+            let row = state::get_by_path(&self.f.engine.pool, 0, "d/t.txt").await;
+            row.unwrap().unwrap()
+        }
+
+        /// The content of all files in "d", sorted.
+        fn contents(&self) -> Vec<String> {
+            let mut contents: Vec<String> = names_in(&self.dir)
+                .iter()
+                .map(|name| std::fs::read_to_string(self.dir.join(name)).unwrap())
+                .collect();
+            contents.sort();
+            contents
         }
 
         async fn planned(&self) -> Vec<super::SyncAction> {
@@ -8343,8 +8375,9 @@ mod guard_tests {
         }
     }
 
-    /// The copy is a new local file: it goes to Box under its own name, once,
-    /// and nothing deletes it.
+    /// The local version goes to Box under the original name, and the copy, a
+    /// new local file, under its own. Each is sent once, and nothing deletes or
+    /// replaces them.
     #[tokio::test]
     async fn conflict_copy_stays_and_is_uploaded() {
         for (event, trash) in [(false, false), (false, true), (true, false)] {
@@ -8362,14 +8395,28 @@ mod guard_tests {
                 relative_path: format!("d/{copy}"),
                 parent_id: String::new(),
             };
-            assert_eq!(c.planned().await, [upload]);
+            let version = super::SyncAction::UploadVersion {
+                relative_path: "d/t.txt".into(),
+                file_id: "ft".into(),
+                etag: None,
+            };
+            assert_eq!(c.planned().await, [upload, version]);
+            // An event for the original is no echo.
+            let meta = std::fs::symlink_metadata(c.dir.join("t.txt")).unwrap();
+            assert!(!super::unchanged_since_sync(&meta, &c.row().await));
             let sent = if event {
                 c.f.local_change(&format!("d/{copy}")).await;
-                c.f.writes()
+                c.f.local_change("d/t.txt").await;
+                c.sent()
             } else {
                 c.pass(None).await
             };
-            assert_eq!(sent, [format!("upload {copy} to fd")]);
+            let expected = [
+                format!("upload {copy} to fd"),
+                "upload version ft".to_string(),
+            ];
+            assert_eq!(sent, expected);
+            assert_eq!(c.row().await.sync_status, "synced");
             for _ in 0..2 {
                 assert_eq!(c.pass(Some(&copy)).await, Vec::<String>::new());
                 assert_eq!(c.copy(), copy);
@@ -8396,8 +8443,8 @@ mod guard_tests {
     async fn conflict_copy_outside_the_rules_stays_local() {
         let mut c = ConflictFixture::new().await;
         c.f.engine.config.sync[0].exclude = vec!["*Conflicted Copy*".into()];
-        for _ in 0..3 {
-            assert_eq!(c.pass(None).await, Vec::<String>::new());
+        for sent in [&[][..], &["upload version ft"], &[]] {
+            assert_eq!(c.pass(None).await, sent);
             c.copy();
         }
         assert_eq!(c.f.tracked().await, ["d", "d/t.txt"]);
@@ -8405,14 +8452,14 @@ mod guard_tests {
 
     #[tokio::test]
     async fn conflict_copy_follows_the_user() {
-        // Deleted before it was uploaded: the Box file stays.
+        // Deleted before it was uploaded: only the local version goes to Box.
         let c = ConflictFixture::new().await;
         c.pass(None).await;
         let copy = c.copy();
         std::fs::remove_file(c.dir.join(&copy)).unwrap();
         c.f.local_change(&format!("d/{copy}")).await;
-        assert_eq!(c.pass(None).await, Vec::<String>::new());
-        assert_eq!(std::fs::read(c.dir.join("t.txt")).unwrap(), b"mine");
+        assert_eq!(c.pass(None).await, ["upload version ft"]);
+        assert_eq!(c.contents(), ["mine"]);
 
         // Changed or deleted after it was uploaded.
         for (edit, expected) in [(true, "upload version new"), (false, "delete file new")] {
@@ -8429,18 +8476,133 @@ mod guard_tests {
         }
     }
 
+    /// Both uploads are tried again. The local file keeps its time meanwhile,
+    /// also when Box has an older one.
     #[tokio::test]
-    async fn conflict_copy_is_sent_after_a_failed_upload() {
+    async fn both_versions_are_sent_after_failed_uploads() {
         let c = ConflictFixture::new().await;
-        c.pass(None).await;
+        let file = c.dir.join("t.txt");
+        super::downloader::set_file_mtime(&file, NEW).unwrap();
+        let mut lists = c.listing(None);
+        lists[1].1[0].content_modified_at = Some(OLD.into());
+        c.f.full_pass(&lists).await;
         let copy = c.copy();
-        // Without the list the upload asks for a token, and there is none.
+        // Without the list the uploads ask for a token, and there is none.
         let writes = c.f.engine.client.test_writes.lock().unwrap().take();
-        c.f.full_pass(&c.listing(None)).await;
-        assert_eq!(c.copy(), copy);
+        for _ in 0..2 {
+            c.f.full_pass(&lists).await;
+            assert_eq!(c.copy(), copy);
+        }
         *c.f.engine.client.test_writes.lock().unwrap() = writes;
-        assert_eq!(c.pass(None).await, [format!("upload {copy} to fd")]);
+        let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
+        let modified = chrono::DateTime::<chrono::Utc>::from(modified);
+        assert_eq!(modified, chrono::DateTime::parse_from_rfc3339(NEW).unwrap());
+        let expected = [
+            format!("upload {copy} to fd"),
+            "upload version ft".to_string(),
+        ];
+        assert_eq!(c.pass(None).await, expected);
         assert_eq!(c.copy(), copy);
+    }
+
+    /// Box gets one more version before the local one is sent.
+    #[tokio::test]
+    async fn newer_box_version_before_the_upload_is_a_new_conflict() {
+        for (tracked, event) in [(true, false), (false, false), (true, true)] {
+            let c = ConflictFixture::new().await;
+            if !tracked {
+                let id = c.row().await.id;
+                state::delete_entry(&c.f.engine.pool, id).await.unwrap();
+            }
+            assert_eq!(c.pass(None).await, Vec::<String>::new());
+            assert_eq!(c.contents(), ["from box", "mine"]);
+            // The name of a copy has the time in seconds.
+            tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+            c.box_has(b"third");
+            if event {
+                c.f.box_change("ft", "t.txt").await;
+            } else {
+                c.f.full_pass(&c.listing(None)).await;
+            }
+            assert!(!c.sent().contains(&"upload version ft".to_string()));
+            assert_eq!(c.contents(), ["from box", "mine", "third"]);
+            assert_eq!(std::fs::read(c.dir.join("t.txt")).unwrap(), b"mine");
+            assert!(
+                c.pass(None)
+                    .await
+                    .contains(&"upload version ft".to_string())
+            );
+        }
+    }
+
+    /// Without the copy the Box version would be only an old one on Box.
+    #[tokio::test]
+    async fn nothing_is_sent_when_the_conflict_copy_cannot_be_written() {
+        use std::os::unix::fs::PermissionsExt;
+        let c = ConflictFixture::new().await;
+        let mode = |mode| {
+            std::fs::set_permissions(&c.dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(0o555);
+        if std::fs::write(c.dir.join("probe"), b"").is_ok() {
+            return; // root writes anywhere
+        }
+        for _ in 0..2 {
+            assert_eq!(c.pass(None).await, Vec::<String>::new());
+        }
+        mode(0o755);
+        assert_eq!(c.contents(), ["mine"]);
+        assert_eq!(c.pass(None).await, Vec::<String>::new());
+        c.copy();
+    }
+
+    /// The version that arrived after the listing is the local one.
+    #[tokio::test]
+    async fn conflict_with_equal_content_uploads_no_version() {
+        let c = ConflictFixture::new().await;
+        let stale = c.listing(None);
+        c.box_has(b"mine");
+        c.f.full_pass(&stale).await;
+        assert_eq!(c.row().await.sync_status, "synced");
+        assert!(
+            !c.pass(None)
+                .await
+                .contains(&"upload version ft".to_string())
+        );
+    }
+
+    /// Versions up to 0.11 recorded the local version of a conflict as synced.
+    /// A newer Box version must not replace it after the upgrade.
+    #[tokio::test]
+    async fn conflict_row_of_an_older_version_is_compared_again() {
+        for status in ["conflict", "error"] {
+            let c = ConflictFixture::new().await;
+            let pool = &c.f.engine.pool;
+            let mut row = c.row().await;
+            row.local_sha1 = Some(crate::util::hash::sha1_of(b"mine"));
+            row.remote_sha1 = Some(crate::util::hash::sha1_of(b"from box"));
+            row.sync_status = status.into();
+            state::upsert(pool, &row).await.unwrap();
+            c.box_has(b"third");
+            sqlx::query("DELETE FROM _sqlx_migrations WHERE version = ?")
+                .bind(state::CONFLICT_COPIES_MIGRATION)
+                .execute(pool)
+                .await
+                .unwrap();
+            let conflict = super::SyncAction::Conflict {
+                relative_path: "d/t.txt".into(),
+                box_id: "ft".into(),
+            };
+            assert_eq!(c.planned().await, [conflict]);
+            crate::db::run_migrations(pool).await.unwrap();
+            assert_eq!(c.pass(None).await, Vec::<String>::new());
+            assert_eq!(c.contents(), ["mine", "third"]);
+            assert!(
+                c.pass(None)
+                    .await
+                    .contains(&"upload version ft".to_string())
+            );
+        }
     }
 
     /// Versions up to 0.11 recorded a copy with the ID of the Box file it came

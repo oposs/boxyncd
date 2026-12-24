@@ -23,6 +23,10 @@ use crate::util::path::means_absent;
 /// can get a ctime that is older than the change by up to this time.
 const COARSEST_STAMP: TimeDelta = TimeDelta::seconds(2);
 
+/// The value for `last_sync_at` of a row that does not hold the content of the
+/// file: every file changed since then, so it is read and compared.
+pub(super) const NEVER_SEEN: &str = "1970-01-01T00:00:00+00:00";
+
 /// How a file looked when its content was read.
 #[derive(Debug, Clone)]
 pub struct Seen {

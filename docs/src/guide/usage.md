@@ -286,6 +286,6 @@ A local file that is edited while boxyncd downloads a new version of it is not o
 
 If both sides happen to change to the same content (identical SHA-1), no conflict is raised.
 
-The conflict copy is a new local file. boxyncd uploads it to Box under its own name and keeps it until you delete it. A copy whose name the rules leave out stays local. The file under the original name goes to Box the next time you change it; until then Box keeps its own version there, and a newer version on Box replaces your local file.
+The conflict copy is a new local file. boxyncd uploads it to Box under its own name and keeps it until you delete it. A copy whose name the rules leave out stays local. Your local version goes to Box under the original name with the next full sync, or earlier when the file changes on either side. If Box has a newer version by then, boxyncd saves that one as another conflict copy first.
 
-To resolve a conflict, compare the two files, save the version you want under the original name, and delete the copy.
+You can resolve conflicts by comparing the two files and deleting the one you don't need. To keep the version from Box under the original name, save it there and delete the copy.

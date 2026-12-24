@@ -6,3 +6,10 @@
 DELETE FROM sync_entries
 WHERE entry_type = 'file' AND trashed_at IS NULL
 AND relative_path GLOB '* (Conflicted Copy [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9][0-9]-[0-9][0-9]-[0-9][0-9])*';
+
+-- The local version of such a conflict was recorded as synced, so a later Box
+-- version would replace it although it never went to Box. Without its row both
+-- versions are compared again. A failed action turned the status into 'error'.
+DELETE FROM sync_entries
+WHERE entry_type = 'file' AND trashed_at IS NULL
+AND sync_status IN ('conflict', 'error') AND local_sha1 IS NOT remote_sha1;

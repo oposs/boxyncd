@@ -31,7 +31,8 @@ A full sync of every root runs at start and then every `full_sync_interval_secs`
 
 When both sides changed a file differently, the local file keeps its name and the Box version is saved next to it as `<name> (Conflicted Copy <date> <time>)<ext>`.
 The copy is a new local file: it is uploaded under its own name when the rules select that name, and stays until it is deleted.
-The local file is uploaded with its next change; a newer Box version that arrives before that replaces it.
+The local version is uploaded under the original name by the next full sync, or earlier when the file changes on either side.
+When Box has a newer version by then, that is a new conflict with a new copy.
 
 A sync root whose local folder vanishes or is emptied while files are tracked in it is suspended.
 A folder counts as empty when nothing in it matches the rules; symbolic links and special files do not count.
