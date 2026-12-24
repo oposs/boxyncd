@@ -38,6 +38,7 @@ The alert goes to the log, to `boxyncd status` and to `00-BOXYNCD-ALERT.txt` in 
 
 A local path that cannot be read counts neither as deleted nor as changed.
 It and its copy on Box stay as they are, and a warning is logged.
+In a root that syncs both ways, a folder that was deleted or moved away on Box stays while something in it cannot be read or deleted, and new files and folders in it are not sent to Box until then.
 A folder whose content cannot be listed stops each full sync of its root with an error in the log until it can be listed again.
 When it is `local_path` itself, it counts as empty or missing.
 

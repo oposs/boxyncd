@@ -195,7 +195,7 @@ This applies to roots that sync both ways too.
 
 If boxyncd cannot read a local file, it keeps the copy on Box and logs `cannot read the local path, it and its copy on Box are left as they are`. A folder whose content cannot be listed stops each full sync of the root with `Failed to read dir` in the log. When that folder is `local_path` itself, it counts as empty or missing, and a root that has synced before is suspended. Both apply to roots that sync both ways too.
 
-In a root that syncs both ways, a folder that was deleted or moved away on Box stays while something in it cannot be read. New files in it are not uploaded until then, and the log shows `not sent to Box yet`.
+In a root that syncs both ways, a folder that was deleted or moved away on Box stays while something in it cannot be read or deleted. New files and folders in it are not sent to Box until then, and the log shows `not sent to Box yet`.
 
 #### Overlapping Box folders
 
@@ -210,6 +210,7 @@ When a file is moved to the Box.com Trash Bin (i.e. deleted in the Box web UI or
 - Only **remote-initiated deletions** are affected — files you delete locally still propagate to Box normally.
 - The path can be absolute or relative to `local_path`. When it falls inside the sync tree, it is automatically excluded from syncing.
 - Trashed files are organized in date-stamped subdirectories (e.g. `.trash/2026-02-19/report.pdf`).
+- A file restored from the Box Trash Bin is downloaded again. When it comes back at the same path, the old copy in the local trash stays there and is not removed after `remote_trash_days`.
 - After `remote_trash_days` (default 30), trashed files are permanently deleted at the end of the next sync cycle.
 
 ### Non-UTF-8 file names

@@ -269,6 +269,8 @@ When both sides change a file differently, boxyncd keeps your local version unde
 - `report.pdf` → `report (Conflicted Copy 2026-02-11 10-30-45).pdf`
 - `Makefile` → `Makefile (Conflicted Copy 2026-02-11 10-30-45)`
 
+A local file that is edited while boxyncd downloads a new version of it is not overwritten. The log shows `changed locally during the download, not overwritten`, and a later full sync compares both versions again.
+
 If both sides happen to change to the same content (identical SHA-1), no conflict is raised.
 
 You can resolve conflicts by comparing the two files and deleting the one you don't need. On the next sync cycle the remaining file will be uploaded to Box.
