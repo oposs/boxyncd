@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use super::observed::Seen;
 use super::state::SyncEntry;
 use crate::config::Direction;
 
@@ -71,6 +72,8 @@ pub struct LocalEntry {
     pub size: u64,
     /// ISO 8601 mtime string.
     pub modified_at: String,
+    /// When the content of a file was read (None for directories).
+    pub seen: Option<Seen>,
 }
 
 /// Snapshot of a remotely-observed file or directory from Box.
@@ -736,6 +739,7 @@ mod tests {
             sha1: Some(sha1.to_string()),
             size: 100,
             modified_at: "2025-01-01T00:00:00Z".to_string(),
+            seen: None,
         }
     }
 

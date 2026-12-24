@@ -17,6 +17,9 @@ impl BoxClient {
     pub async fn get_file(&self, file_id: &str) -> Result<BoxFile> {
         #[cfg(test)]
         if let Some(files) = self.test_files.lock().unwrap().as_ref() {
+            if let Some(during) = self.test_during.lock().unwrap().as_mut() {
+                during(&format!("file {file_id}"));
+            }
             self.test_reads
                 .lock()
                 .unwrap()

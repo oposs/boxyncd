@@ -4,6 +4,7 @@ pub mod filter;
 mod filter_flow;
 mod filter_report;
 pub mod local_watcher;
+mod observed;
 pub mod reconciler;
 pub mod remote_watcher;
 pub mod state;
@@ -27,6 +28,7 @@ use crate::util::path::{self as sync_path, means_absent};
 use filter::{PathFilter, Side, Verdict};
 
 pub use filter_flow::{FILTER_QUIET, FilterScheduler, confirmed_rules};
+pub(crate) use observed::unchanged_since_sync;
 use reconciler::{LocalEntry, RemoteEntry, RemoteKind, SkippedRemote, SyncAction};
 pub use remote_watcher::RemoteEvent;
 use state::SyncEntry;
@@ -488,8 +490,9 @@ impl SyncEngine {
                 &remote_tree,
                 &local_tree,
             )
-            .await?;
-        outcome.merge(fixup);
+            .await;
+        self.remember_unchanged(&db_entries, &local_tree).await?;
+        outcome.merge(fixup?);
 
         Ok(outcome)
     }
@@ -674,19 +677,15 @@ impl SyncEngine {
                 // Remote is older — set local mtime to match
                 let full_path = sync_path::local_path(base_path, path, self.charset());
                 let ts_str = remote.modified_at.as_deref().unwrap_or_default();
-                downloader::set_file_mtime(&full_path, ts_str)?;
-                // Re-read local mtime and update DB
-                let local_meta = tokio::fs::metadata(&full_path).await?;
-                let dur = local_meta
-                    .modified()?
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default();
-                let new_local_mtime =
-                    chrono::DateTime::from_timestamp(dur.as_secs() as i64, dur.subsec_nanos())
-                        .unwrap_or_default()
-                        .to_rfc3339();
+                let Some((modified_at, known_at)) =
+                    observed::set_time_if_unchanged(&full_path, local, ts_str).await?
+                else {
+                    tracing::info!(path = %path, "changed locally during the sync, handled later");
+                    continue;
+                };
                 let mut entry = row;
-                entry.local_modified_at = Some(new_local_mtime);
+                entry.local_modified_at = Some(modified_at);
+                entry.last_sync_at = Some(known_at);
                 state::upsert(&self.pool, &entry).await?;
                 fixed += 1;
                 tracing::debug!(path = %path, "fixup: set local mtime to older remote timestamp");
@@ -697,6 +696,7 @@ impl SyncEngine {
                     self.client.update_file_info(box_id, &new_time).await?;
                     let mut entry = row.clone();
                     entry.remote_modified_at = Some(new_time);
+                    // `last_sync_at` stays: nobody looked at the local file.
                     state::upsert(&self.pool, &entry).await?;
                     outcome.modified_remote = true;
                     fixed += 1;
@@ -713,6 +713,39 @@ impl SyncEngine {
         }
 
         Ok(outcome)
+    }
+
+    /// Record when the files that were read in this pass and still have the
+    /// content of their row were looked at, so that the next pass does not read
+    /// them again. Rows written in this pass are left alone.
+    async fn remember_unchanged(
+        &self,
+        db_entries: &[SyncEntry],
+        local_tree: &[LocalEntry],
+    ) -> Result<()> {
+        let db_by_path: std::collections::HashMap<&str, &SyncEntry> = db_entries
+            .iter()
+            .map(|e| (e.relative_path.as_str(), e))
+            .collect();
+        let mut looks = Vec::new();
+        for local in local_tree {
+            // A file changed just now is read once more in the next pass.
+            let Some(seen) = &local.seen else { continue };
+            if !seen.read || seen.ctime > seen.known_at {
+                continue;
+            }
+            let Some(row) = db_by_path.get(local.relative_path.as_str()) else {
+                continue;
+            };
+            if row.entry_type == "file" && local.sha1.is_some() && local.sha1 == row.local_sha1 {
+                looks.push(state::LocalLook {
+                    row,
+                    modified_at: &local.modified_at,
+                    known_at: seen.known_at.to_rfc3339(),
+                });
+            }
+        }
+        state::record_local_looks(&self.pool, &looks).await
     }
 
     /// Walk the remote Box folder tree concurrently, building a flat list of RemoteEntry.
@@ -812,6 +845,7 @@ impl SyncEngine {
 
             while let Some(entry) = read_dir.next_entry().await? {
                 let path = entry.path();
+                let look = chrono::Utc::now();
                 let meta = match tokio::fs::symlink_metadata(&path).await {
                     Ok(m) => m,
                     Err(e) => {
@@ -872,6 +906,7 @@ impl SyncEngine {
                         sha1: None,
                         size: 0,
                         modified_at: String::new(),
+                        seen: None,
                     });
 
                     // Recurse
@@ -887,42 +922,35 @@ impl SyncEngine {
                     .await?;
                 } else if meta.is_file() {
                     let size = meta.len();
-                    let mtime = {
-                        use std::time::UNIX_EPOCH;
-                        let dur = meta
-                            .modified()
-                            .unwrap_or(UNIX_EPOCH)
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default();
-                        chrono::DateTime::from_timestamp(dur.as_secs() as i64, dur.subsec_nanos())
-                            .unwrap_or_default()
-                            .to_rfc3339()
+                    let mtime = observed::mtime(&meta).to_rfc3339();
+                    let seen = observed::Seen {
+                        ctime: observed::ctime(&meta),
+                        known_at: observed::known_since(look),
+                        read: true,
                     };
 
-                    // If the file's inode hasn't changed since the last sync
-                    // (ctime <= last_sync_at), reuse the cached SHA1 from the DB
-                    // instead of reading the file — avoids I/O and inotify noise.
-                    let sha1 = if let Some(cached) = cached_sha1(&meta, &relative, db_by_path) {
-                        cached
-                    } else if !hash_unknown {
-                        None
-                    } else {
-                        match hash::compute_sha1(&path).await {
-                            Ok(h) => Some(h),
-                            Err(e) => {
-                                tracing::warn!(
-                                    path = %relative, error = %e, "SHA-1 failed, skipping"
-                                );
-                                if !e
-                                    .downcast_ref::<std::io::Error>()
-                                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
-                                {
-                                    walk.unreadable.insert(relative);
+                    let (sha1, seen) =
+                        if let Some(cached) = cached_sha1(&meta, look, &relative, db_by_path) {
+                            cached
+                        } else if !hash_unknown {
+                            (None, seen)
+                        } else {
+                            match hash::compute_sha1(&path).await {
+                                Ok(h) => (Some(h), seen),
+                                Err(e) => {
+                                    tracing::warn!(
+                                        path = %relative, error = %e, "SHA-1 failed, skipping"
+                                    );
+                                    if !e
+                                        .downcast_ref::<std::io::Error>()
+                                        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+                                    {
+                                        walk.unreadable.insert(relative);
+                                    }
+                                    continue;
                                 }
-                                continue;
                             }
-                        }
-                    };
+                        };
 
                     walk.entries.push(LocalEntry {
                         relative_path: relative,
@@ -930,6 +958,7 @@ impl SyncEngine {
                         sha1,
                         size,
                         modified_at: mtime,
+                        seen: Some(seen),
                     });
                 } else {
                     // A socket, FIFO or device: never synced.
@@ -1030,6 +1059,11 @@ impl SyncEngine {
             return Ok(SyncOutcome::default());
         }
 
+        // The local item of the action as it was listed.
+        let listed = || {
+            let path = action_path(action)?;
+            local_tree.iter().find(|e| e.relative_path == path)
+        };
         let mut outcome = SyncOutcome::default();
         match action {
             SyncAction::Download {
@@ -1044,6 +1078,7 @@ impl SyncEngine {
                     relative_path,
                     root_index,
                     probe,
+                    listed(),
                 )
                 .await?;
             }
@@ -1110,6 +1145,11 @@ impl SyncEngine {
                 if on_disk_dir || tracked_dir {
                     self.delete_local_dir(root_index, probe, relative_path)
                         .await?;
+                } else if let Some(listed) = listed()
+                    && observed::changed_since(&full_path, listed).await?
+                {
+                    // The row stays, so the next look uploads the file.
+                    tracing::info!(path = %relative_path, "file kept: it changed since the last sync");
                 } else if let Some(trash_base) = root.resolved_remote_trash_path() {
                     // Move to trash instead of deleting
                     let meta = tokio::fs::metadata(&full_path).await;
@@ -1321,26 +1361,16 @@ impl SyncEngine {
                     &conflict_rel,
                     root_index,
                     probe,
+                    None,
                 )
                 .await?;
 
-                // Also record the local version's current state
+                // Also record the local version as it was listed: an edit made
+                // since then is found as a change of it.
                 let local_path = sync_path::local_path(base_path, relative_path, self.charset());
-                if local_path.exists() {
-                    let local_sha1 = hash::compute_sha1(&local_path).await?;
-                    let local_meta = tokio::fs::metadata(&local_path).await?;
-                    let local_mtime = {
-                        use std::time::UNIX_EPOCH;
-                        let dur = local_meta
-                            .modified()
-                            .unwrap_or(UNIX_EPOCH)
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default();
-                        chrono::DateTime::from_timestamp(dur.as_secs() as i64, dur.subsec_nanos())
-                            .unwrap_or_default()
-                            .to_rfc3339()
-                    };
-
+                if let Some(local) = listed()
+                    && local_path.exists()
+                {
                     // Find the remote entry for this path
                     let remote = remote_by_path.get(relative_path.as_str());
                     let entry = SyncEntry {
@@ -1350,15 +1380,15 @@ impl SyncEngine {
                         box_parent_id: remote.map(|r| r.parent_id.clone()),
                         entry_type: "file".into(),
                         relative_path: relative_path.clone(),
-                        local_sha1: Some(local_sha1),
+                        local_sha1: local.sha1.clone(),
                         remote_sha1: remote.and_then(|r| r.sha1.clone()),
                         remote_etag: remote.and_then(|r| r.etag.clone()),
                         remote_version_id: None,
                         remote_modified_at: remote.and_then(|r| r.modified_at.clone()),
-                        local_modified_at: Some(local_mtime),
-                        local_size: Some(local_meta.len() as i64),
+                        local_modified_at: Some(local.modified_at.clone()),
+                        local_size: Some(local.size as i64),
                         sync_status: "conflict".into(),
-                        last_sync_at: None,
+                        last_sync_at: local.seen.as_ref().map(|s| s.known_at.to_rfc3339()),
                         last_error: None,
                         retry_count: 0,
                         trashed_at: None,
@@ -1377,9 +1407,7 @@ impl SyncEngine {
                 tracing::debug!(path = %relative_path, "recording as synced");
                 // Build entry from current local + remote state
                 let remote = remote_by_path.get(relative_path.as_str());
-                let local = local_tree
-                    .iter()
-                    .find(|e| e.relative_path == *relative_path);
+                let local = listed();
 
                 let is_file = !local.is_some_and(|l| l.is_dir);
 
@@ -1388,6 +1416,9 @@ impl SyncEngine {
                 // root the local one always counts.
                 let mut final_local_mtime = local.map(|l| l.modified_at.clone());
                 let mut final_remote_mtime = remote.and_then(|r| r.modified_at.clone());
+                let mut known_at = local
+                    .and_then(|l| l.seen.as_ref())
+                    .map(|s| s.known_at.to_rfc3339());
 
                 if is_file
                     && let (Some(local_ts), Some(remote_ts)) = (
@@ -1422,25 +1453,17 @@ impl SyncEngine {
                         let ts_str = remote
                             .and_then(|r| r.modified_at.clone())
                             .unwrap_or_default();
-                        downloader::set_file_mtime(&full_path, &ts_str)?;
-                        // Re-read local mtime after adjustment
-                        let local_meta = tokio::fs::metadata(&full_path).await?;
-                        let dur = local_meta
-                            .modified()?
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default();
-                        final_local_mtime = Some(
-                            chrono::DateTime::from_timestamp(
-                                dur.as_secs() as i64,
-                                dur.subsec_nanos(),
-                            )
-                            .unwrap_or_default()
-                            .to_rfc3339(),
-                        );
-                        tracing::debug!(
-                            path = %relative_path,
-                            "consolidated: set local mtime to older remote timestamp"
-                        );
+                        if let Some(local) = local
+                            && let Some((modified_at, set_at)) =
+                                observed::set_time_if_unchanged(&full_path, local, &ts_str).await?
+                        {
+                            final_local_mtime = Some(modified_at);
+                            known_at = Some(set_at);
+                            tracing::debug!(
+                                path = %relative_path,
+                                "consolidated: set local mtime to older remote timestamp"
+                            );
+                        }
                     } else if local_ts < remote_ts {
                         // Local is older — push it to Box
                         if let Some(r) = remote {
@@ -1473,7 +1496,7 @@ impl SyncEngine {
                     local_modified_at: final_local_mtime,
                     local_size: local.map(|l| l.size as i64),
                     sync_status: "synced".into(),
-                    last_sync_at: None,
+                    last_sync_at: known_at,
                     last_error: None,
                     retry_count: 0,
                 };
@@ -2245,29 +2268,25 @@ impl SyncEngine {
                 sha1: None,
                 size: 0,
                 modified_at: String::new(),
+                seen: None,
             }));
         }
 
         if meta.is_file() {
-            let size = meta.len();
-            let mtime = {
-                use std::time::UNIX_EPOCH;
-                let dur = meta
-                    .modified()
-                    .unwrap_or(UNIX_EPOCH)
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default();
-                chrono::DateTime::from_timestamp(dur.as_secs() as i64, dur.subsec_nanos())
-                    .unwrap_or_default()
-                    .to_rfc3339()
+            // A change between the look above and this time is in the checksum.
+            let seen = observed::Seen {
+                ctime: observed::ctime(&meta),
+                known_at: observed::known_since(chrono::Utc::now()),
+                read: true,
             };
             let sha1 = Some(hash::compute_sha1(&full_path).await?);
             return Ok(Some(LocalEntry {
                 relative_path: relative_path.to_string(),
                 is_dir: false,
                 sha1,
-                size,
-                modified_at: mtime,
+                size: meta.len(),
+                modified_at: observed::mtime(&meta).to_rfc3339(),
+                seen: Some(seen),
             }));
         }
 
@@ -3033,32 +3052,27 @@ impl SyncEngine {
     }
 }
 
-/// Check whether a file's inode is unchanged since the last sync by comparing
-/// ctime (nanosecond precision) against the DB's `last_sync_at`.  If unchanged,
-/// return the cached SHA1 from the DB — avoids reading the file and generating
-/// inotify noise from the atime update.
+/// The checksum in the DB row of a file that did not change since the last sync
+/// ([`unchanged_since_sync`]). It avoids reading the file, and with it the
+/// inotify noise from the atime update. `look` is a time before `meta` was read.
 fn cached_sha1(
     meta: &std::fs::Metadata,
+    look: chrono::DateTime<chrono::Utc>,
     relative: &str,
     db_by_path: &std::collections::HashMap<&str, &SyncEntry>,
-) -> Option<Option<String>> {
-    use std::os::unix::fs::MetadataExt;
-
-    let entry = db_by_path.get(relative)?;
-    let sync_ns = entry
-        .last_sync_at
-        .as_ref()
-        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-        .map(|dt| dt.timestamp() as i128 * 1_000_000_000 + dt.timestamp_subsec_nanos() as i128)?;
-
-    let file_ctime_ns = meta.ctime() as i128 * 1_000_000_000 + meta.ctime_nsec() as i128;
-
-    if file_ctime_ns <= sync_ns {
-        tracing::trace!(path = %relative, "ctime unchanged, reusing cached SHA1");
-        Some(entry.local_sha1.clone())
-    } else {
-        None
-    }
+) -> Option<(Option<String>, observed::Seen)> {
+    let entry = db_by_path
+        .get(relative)
+        .filter(|entry| unchanged_since_sync(meta, entry))?;
+    tracing::trace!(path = %relative, "ctime unchanged, reusing cached SHA1");
+    let ctime = observed::ctime(meta);
+    let seen = observed::Seen {
+        ctime,
+        // The row held the content at `look`, and the content with this ctime.
+        known_at: observed::known_since(look).max(ctime),
+        read: false,
+    };
+    Some((entry.local_sha1.clone(), seen))
 }
 
 /// Box folders created in a full pass: their IDs by relative path.
@@ -4882,6 +4896,7 @@ mod guard_tests {
             sha1: Some("x".into()),
             size: 1,
             modified_at: chrono::DateTime::<chrono::Utc>::from(before).to_rfc3339(),
+            seen: None,
         }];
         let remote = [remote_entry("a.txt", "b1", "2020-01-01T00:00:00Z")];
 
@@ -4924,6 +4939,7 @@ mod guard_tests {
             sha1: Some("x".into()),
             size: 1,
             modified_at: "2025-01-01T00:00:00.123456789+00:00".into(),
+            seen: None,
         };
         let remote = remote_entry("a.txt", "b1", "2024-12-31T16:00:00-08:00");
         let action = super::SyncAction::RecordSynced {
@@ -7225,6 +7241,273 @@ mod guard_tests {
         assert_eq!(row.local_size, Some(8));
     }
 
+    /// A two-way root that syncs "d/t.txt", as listed on Box, and has the new
+    /// file "a.txt", whose upload runs before anything is done for "d/t.txt".
+    /// The first Box call that starts with `during` finds "d/t.txt" edited.
+    struct EditFixture {
+        f: MovedFixture,
+        listed: crate::box_api::types::BoxItem,
+        file: std::path::PathBuf,
+        edits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    const OLD: &str = "2020-01-01T00:00:00Z";
+    const NEW: &str = "2025-01-01T00:00:00Z";
+
+    impl EditFixture {
+        async fn new(tracked: bool, local_time: &str, box_time: &str, during: &str) -> Self {
+            let f = MovedFixture::new(false, "123").await;
+            f.delete_locally("keep.txt");
+            std::fs::write(f.root.path().join("a.txt"), b"a").unwrap();
+            let file = f.root.path().join("d/t.txt");
+            super::downloader::set_file_mtime(&file, local_time).unwrap();
+            let row = state::get_by_path(&f.engine.pool, 0, "d/t.txt").await;
+            let mut row = row.unwrap().unwrap();
+            row.remote_sha1 = row.local_sha1.clone();
+            let look = super::observed::known_since(chrono::Utc::now());
+            row.last_sync_at = Some(look.to_rfc3339());
+            state::upsert(&f.engine.pool, &row).await.unwrap();
+            if !tracked {
+                state::delete_entry(&f.engine.pool, row.id).await.unwrap();
+            }
+            let mut listed = box_item("file", "t.txt");
+            listed.id = "ft".into();
+            listed.sha1 = row.local_sha1;
+            listed.content_modified_at = Some(box_time.into());
+
+            let edits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (count, path, during) = (edits.clone(), file.clone(), during.to_string());
+            *f.engine.client.test_during.lock().unwrap() = Some(Box::new(move |call| {
+                let first = std::sync::atomic::Ordering::SeqCst;
+                if call.starts_with(&during) && count.fetch_add(1, first) == 0 {
+                    std::fs::write(&path, b"edited").unwrap();
+                }
+            }));
+            Self {
+                f,
+                listed,
+                file,
+                edits,
+            }
+        }
+
+        fn edited(&self) -> bool {
+            self.edits.load(std::sync::atomic::Ordering::SeqCst) > 0
+        }
+
+        /// A full pass with the file on Box as `listed`; the changes on Box
+        /// without the ones for "a.txt".
+        async fn pass(&self) -> Vec<String> {
+            let mut a = box_item("file", "a.txt");
+            (a.id, a.sha1) = ("new".into(), None);
+            let mut top = vec![box_folder("fd", "d")];
+            if self.f.tracked().await.contains(&"a.txt".to_string()) {
+                top.push(a);
+            }
+            self.f
+                .full_pass(&[("123", top), ("fd", vec![self.listed.clone()])])
+                .await;
+            let mut writes = self.f.writes();
+            writes.retain(|w| !w.contains("a.txt") && w != "upload version new");
+            writes
+        }
+
+        async fn is_echo(&self) -> bool {
+            let row = state::get_by_path(&self.f.engine.pool, 0, "d/t.txt").await;
+            let meta = std::fs::symlink_metadata(&self.file).unwrap();
+            super::unchanged_since_sync(&meta, &row.unwrap().unwrap())
+        }
+
+        /// The edit is on the disk with its own time, its event counts, and
+        /// the next pass sends it, once.
+        async fn assert_edit_is_sent(&mut self, case: &str) {
+            assert!(self.edited(), "{case}: no edit");
+            assert_eq!(std::fs::read(&self.file).unwrap(), b"edited", "{case}");
+            let modified = std::fs::metadata(&self.file).unwrap().modified().unwrap();
+            assert!(modified.elapsed().unwrap().as_secs() < 60, "{case}: time");
+            assert!(!self.is_echo().await, "{case}: event dropped");
+            assert_eq!(self.pass().await, ["upload version ft"], "{case}");
+
+            self.listed.sha1 = Some("sent".into());
+            let row = state::get_by_path(&self.f.engine.pool, 0, "d/t.txt").await;
+            self.listed.content_modified_at = row.unwrap().unwrap().remote_modified_at;
+            for _ in 0..2 {
+                assert_eq!(self.pass().await, Vec::<String>::new(), "{case}: again");
+            }
+        }
+    }
+
+    /// The file is edited after the walk of the pass, or while boxyncd sends
+    /// or records it. The pass must not record the edit as synced.
+    #[tokio::test]
+    async fn edit_during_a_pass_is_sent_later() {
+        for (tracked, local, on_box, during) in [
+            (true, NEW, OLD, "upload a.txt"),
+            (true, OLD, NEW, "upload a.txt"),
+            (true, OLD, NEW, "set time ft"),
+            (false, NEW, OLD, "upload a.txt"),
+            (false, OLD, NEW, "upload a.txt"),
+            (false, OLD, NEW, "set time ft"),
+            (false, OLD, OLD, "upload a.txt"),
+        ] {
+            let case = format!("tracked {tracked}, {local} here, {on_box} on Box, {during}");
+            let mut e = EditFixture::new(tracked, local, on_box, during).await;
+            e.pass().await;
+            e.assert_edit_is_sent(&case).await;
+        }
+    }
+
+    /// The same while an upload of the file runs.
+    #[tokio::test]
+    async fn edit_during_an_upload_is_sent_later() {
+        let mut e = EditFixture::new(true, OLD, OLD, "upload version ft").await;
+        std::fs::write(&e.file, b"first").unwrap();
+        assert_eq!(e.pass().await, ["upload version ft"]);
+        e.listed.sha1 = Some("sent".into());
+        e.assert_edit_is_sent("new version").await;
+
+        let mut e = EditFixture::new(true, OLD, OLD, "upload t.txt").await;
+        std::fs::write(&e.file, b"first").unwrap();
+        e.f.full_pass(&[("123", vec![box_folder("fd", "d")]), ("fd", vec![])])
+            .await;
+        assert!(e.f.writes().contains(&"upload t.txt to fd".to_string()));
+        assert!(e.edited());
+        assert!(!e.is_echo().await);
+        (e.listed.id, e.listed.sha1) = ("new".into(), None);
+        e.f.full_pass(&[
+            ("123", vec![box_folder("fd", "d")]),
+            ("fd", vec![e.listed.clone()]),
+        ])
+        .await;
+        assert!(e.f.writes().contains(&"upload version new".to_string()));
+    }
+
+    /// The file changed on Box, and is edited here while the new version is
+    /// fetched, or directly after it was written.
+    #[tokio::test]
+    async fn edit_during_a_download_is_kept() {
+        let from_box = |e: &mut EditFixture| {
+            e.f.place("ft", IN_D);
+            let mut files = e.f.engine.client.test_files.lock().unwrap();
+            let file = files.as_mut().unwrap().get_mut("ft").unwrap();
+            // SHA-1 of "from box"
+            file.sha1 = Some("new".into());
+            file.content_modified_at = Some(NEW.into());
+            (e.listed.sha1, e.listed.content_modified_at) = (Some("new".into()), Some(NEW.into()));
+        };
+        let conflict_copies = |e: &EditFixture| {
+            let mut names = names_in(e.file.parent().unwrap());
+            names.retain(|n| n.contains("Conflicted"));
+            names.len()
+        };
+
+        // After the new version was written: a change of that version.
+        let mut e = EditFixture::new(true, OLD, OLD, "file ft").await;
+        from_box(&mut e);
+        *e.f.engine.client.test_content.lock().unwrap() = Some(Box::new(|_| b"from box".to_vec()));
+        e.pass().await;
+        e.assert_edit_is_sent("written").await;
+        assert_eq!(conflict_copies(&e), 0);
+
+        // While it is fetched, for a tracked file and for a new one: the next
+        // pass finds a conflict.
+        for tracked in [true, false] {
+            let mut e = EditFixture::new(tracked, OLD, OLD, "never").await;
+            from_box(&mut e);
+            if !tracked {
+                std::fs::remove_file(&e.file).unwrap();
+            }
+            let path = e.file.clone();
+            *e.f.engine.client.test_content.lock().unwrap() = Some(Box::new(move |_| {
+                std::fs::write(&path, b"edited").unwrap();
+                b"from box".to_vec()
+            }));
+            for pass in 1..=2 {
+                e.pass().await;
+                assert_eq!(
+                    std::fs::read(&e.file).unwrap(),
+                    b"edited",
+                    "{tracked} {pass}"
+                );
+                assert_eq!(conflict_copies(&e), pass - 1, "{tracked} {pass}");
+                let names = names_in(e.file.parent().unwrap());
+                assert!(!names.iter().any(|n| n.ends_with(".tmp")), "{names:?}");
+            }
+        }
+    }
+
+    /// The file was deleted on Box and is edited here before the pass deletes
+    /// it: the edit wins, as it does when the walk finds it.
+    #[tokio::test]
+    async fn edit_before_a_local_delete_is_kept() {
+        for trash in [false, true] {
+            let outside = tempfile::tempdir().unwrap();
+            let mut e = EditFixture::new(true, OLD, OLD, "upload a.txt").await;
+            e.f.engine.config.sync[0].remote_trash_path = trash.then(|| outside.path().into());
+            let gone = [("123", vec![box_folder("fd", "d")]), ("fd", vec![])];
+            e.f.full_pass(&gone).await;
+            assert!(e.edited());
+            assert_eq!(std::fs::read(&e.file).unwrap(), b"edited", "{trash}");
+            e.f.writes();
+            e.f.full_pass(&gone).await;
+            assert!(e.f.writes().contains(&"upload t.txt to fd".to_string()));
+        }
+    }
+
+    /// boxyncd's own writes are no local changes: the time it sets in a pass
+    /// and a downloaded file.
+    #[tokio::test]
+    async fn own_writes_are_an_echo() {
+        for tracked in [true, false] {
+            let e = EditFixture::new(tracked, NEW, OLD, "never").await;
+            e.pass().await;
+            assert!(e.is_echo().await, "time set, tracked {tracked}");
+        }
+        let mut e = EditFixture::new(true, OLD, OLD, "never").await;
+        e.f.place("ft", IN_D);
+        {
+            let mut files = e.f.engine.client.test_files.lock().unwrap();
+            let file = files.as_mut().unwrap().get_mut("ft").unwrap();
+            file.sha1 = Some("new".into());
+            file.content_modified_at = Some(NEW.into());
+        }
+        (e.listed.sha1, e.listed.content_modified_at) = (Some("new".into()), Some(NEW.into()));
+        *e.f.engine.client.test_content.lock().unwrap() = Some(Box::new(|_| b"from box".to_vec()));
+        e.pass().await;
+        assert_eq!(std::fs::read(&e.file).unwrap(), b"from box");
+        assert!(e.is_echo().await, "downloaded");
+    }
+
+    /// A file whose content is read in one pass is not read in the next ones,
+    /// also when only its metadata changed.
+    #[tokio::test]
+    async fn unchanged_files_are_read_once() {
+        let e = EditFixture::new(true, OLD, OLD, "never").await;
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o640);
+        std::fs::set_permissions(&e.file, mode).unwrap();
+        assert!(!e.is_echo().await);
+        tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+        assert_eq!(e.pass().await, Vec::<String>::new());
+        assert!(e.is_echo().await);
+    }
+
+    /// Rows of older versions can name a time after an edit they do not hold.
+    /// The modification time of the file still tells.
+    #[tokio::test]
+    async fn edit_hidden_by_an_old_row_is_found() {
+        let e = EditFixture::new(true, OLD, OLD, "never").await;
+        let row = state::get_by_path(&e.f.engine.pool, 0, "d/t.txt").await;
+        let mut row = row.unwrap().unwrap();
+        row.local_modified_at = Some(OLD.into());
+        row.last_sync_at = None;
+        std::fs::write(&e.file, b"edited").unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        state::upsert(&e.f.engine.pool, &row).await.unwrap();
+        assert!(!e.is_echo().await);
+        assert_eq!(e.pass().await, ["upload version ft"]);
+    }
+
     /// The place check compares the names of Box with the tracked path.
     #[tokio::test]
     async fn events_on_paths_with_umlauts_are_allowed() {
@@ -7326,6 +7609,7 @@ mod guard_tests {
             sha1: Some("x".into()),
             size: 1,
             modified_at: "2020-01-01T00:00:00Z".into(),
+            seen: None,
         }];
         state::upsert(&engine.pool, &entry("a.txt")).await.unwrap(); // Box ID "b"
         let db = state::get_all_for_root(&engine.pool, 0).await.unwrap();
@@ -7352,6 +7636,7 @@ mod guard_tests {
             sha1: Some("x".into()),
             size: 1,
             modified_at: "2020-01-01T00:00:00Z".into(),
+            seen: None,
         }];
         let remote = [remote_entry("d/t.txt", "ft", "2025-01-01T00:00:00Z")];
         state::set_error(&f.engine.pool, row.id, "upload failed")
@@ -7468,6 +7753,7 @@ mod guard_tests {
                 sha1: None,
                 size: 1,
                 modified_at: String::new(),
+                seen: None,
             }],
             ..Default::default()
         };

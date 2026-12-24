@@ -7,6 +7,7 @@ use crate::box_api::BoxClient;
 use crate::util::hash;
 use crate::util::path::{self as sync_path, LegacyCharset};
 
+use super::observed;
 use super::state::{self, SyncEntry};
 
 /// Upload a new file to Box and record the synced state in the DB.
@@ -28,8 +29,11 @@ pub async fn upload_and_record(
         .filter(|n| !n.is_empty())
         .context("Invalid file name")?;
 
-    let local_sha1 = hash::compute_sha1(&local_path).await?;
+    // An edit during the upload must not count as sent: first the time, then
+    // the look at the file.
+    let known_at = observed::known_since(chrono::Utc::now());
     let local_meta = tokio::fs::metadata(&local_path).await?;
+    let local_sha1 = hash::compute_sha1(&local_path).await?;
     let local_mtime = file_mtime_rfc3339(&local_meta)?;
 
     let remote_file = client
@@ -52,7 +56,7 @@ pub async fn upload_and_record(
         local_modified_at: Some(local_mtime),
         local_size: Some(local_meta.len() as i64),
         sync_status: "synced".into(),
-        last_sync_at: None,
+        last_sync_at: Some(known_at.to_rfc3339()),
         last_error: None,
         retry_count: 0,
         trashed_at: None,
@@ -74,8 +78,10 @@ pub async fn upload_version_and_record(
     etag: Option<&str>,
     root_index: i64,
 ) -> Result<()> {
-    let local_sha1 = hash::compute_sha1(local_path).await?;
+    // In this order, as in `upload_and_record`.
+    let known_at = observed::known_since(chrono::Utc::now());
     let local_meta = tokio::fs::metadata(local_path).await?;
+    let local_sha1 = hash::compute_sha1(local_path).await?;
     let local_mtime = file_mtime_rfc3339(&local_meta)?;
 
     let remote_file = client
@@ -98,7 +104,7 @@ pub async fn upload_version_and_record(
         local_modified_at: Some(local_mtime),
         local_size: Some(local_meta.len() as i64),
         sync_status: "synced".into(),
-        last_sync_at: None,
+        last_sync_at: Some(known_at.to_rfc3339()),
         last_error: None,
         retry_count: 0,
         trashed_at: None,

@@ -463,6 +463,7 @@ mod tests {
             sha1: None,
             size: 0,
             modified_at: String::new(),
+            seen: None,
         }
     }
 

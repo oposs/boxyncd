@@ -130,8 +130,11 @@ pub async fn get_by_path(
 }
 
 /// Insert or update a sync entry (upsert on sync_root_index + relative_path).
+///
+/// `last_sync_at` is now if the entry has none. For a file whose content was
+/// read before, the entry must say when: see the module `observed`.
 pub async fn upsert(pool: &SqlitePool, e: &SyncEntry) -> Result<i64> {
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = || chrono::Utc::now().to_rfc3339();
 
     let result = sqlx::query(
         r#"INSERT INTO sync_entries (
@@ -172,7 +175,7 @@ pub async fn upsert(pool: &SqlitePool, e: &SyncEntry) -> Result<i64> {
     .bind(&e.local_modified_at)
     .bind(e.local_size)
     .bind(&e.sync_status)
-    .bind(&now)
+    .bind(e.last_sync_at.clone().unwrap_or_else(now))
     .bind(&e.last_error)
     .bind(e.retry_count)
     .execute(pool)
@@ -180,6 +183,32 @@ pub async fn upsert(pool: &SqlitePool, e: &SyncEntry) -> Result<i64> {
     .context("Failed to upsert sync entry")?;
 
     Ok(result.last_insert_rowid())
+}
+
+/// A look at a local file that still has the content of its row.
+pub struct LocalLook<'a> {
+    pub row: &'a SyncEntry,
+    pub modified_at: &'a str,
+    pub known_at: String,
+}
+
+/// Record `looks` in the rows that nobody wrote since they were read.
+pub async fn record_local_looks(pool: &SqlitePool, looks: &[LocalLook<'_>]) -> Result<()> {
+    let mut tx = pool.begin().await.context("Failed to begin transaction")?;
+    for look in looks {
+        sqlx::query(
+            "UPDATE sync_entries SET last_sync_at = ?, local_modified_at = ?
+             WHERE id = ? AND last_sync_at IS ?",
+        )
+        .bind(&look.known_at)
+        .bind(look.modified_at)
+        .bind(look.row.id)
+        .bind(&look.row.last_sync_at)
+        .execute(&mut *tx)
+        .await
+        .context("Failed to record a look at a local file")?;
+    }
+    tx.commit().await.context("Failed to commit looks at files")
 }
 
 /// Delete a sync entry by ID.

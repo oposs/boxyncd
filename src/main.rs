@@ -154,8 +154,6 @@ async fn check_local_change(
     cfg: &config::Config,
     change: &sync::local_watcher::LocalChange,
 ) -> LocalChangeKind {
-    use std::os::unix::fs::MetadataExt;
-
     let root = &cfg.sync[change.root_index];
     let base_path = &root.local_path;
 
@@ -195,19 +193,7 @@ async fn check_local_change(
         .flatten();
 
     let is_echo = match (meta, db_entry) {
-        // Tracked entry: compare ctime (nanosecond precision) against last_sync_at
-        (Some(m), Some(entry)) => {
-            let file_ctime_ns = m.ctime() as i128 * 1_000_000_000 + m.ctime_nsec() as i128;
-            let sync_ns = entry
-                .last_sync_at
-                .as_ref()
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                .map(|dt| {
-                    dt.timestamp() as i128 * 1_000_000_000 + dt.timestamp_subsec_nanos() as i128
-                })
-                .unwrap_or(0);
-            file_ctime_ns <= sync_ns
-        }
+        (Some(m), Some(entry)) => sync::unchanged_since_sync(&m, &entry),
         // Deleted and already removed from DB → echo from our own delete
         (None, None) => true,
         // New file or deletion not yet processed → real change

@@ -8,6 +8,8 @@ use crate::util::hash;
 use crate::util::path as sync_path;
 
 use super::RootProbe;
+use super::observed::{self, Seen};
+use super::reconciler::LocalEntry;
 use super::state::{self, SyncEntry};
 
 /// Set a local file's mtime to match an RFC 3339 timestamp (e.g. from Box's
@@ -31,7 +33,11 @@ pub(super) fn set_file_mtime(path: &Path, rfc3339: &str) -> Result<()> {
 ///
 /// Fetches the whole content first, as that can take long, and only then asks
 /// `probe` and writes: to a `.boxyncd.tmp` file, then a rename for atomicity.
-/// After writing, computes the local SHA-1 and upserts the DB entry.
+/// Fails when the local file is no longer the one that was `listed`, or was not
+/// listed and is there now. The next full pass then sees both changes.
+///
+/// The DB entry holds the downloaded content: an edit that follows at once is a
+/// change of it.
 pub async fn download_and_record(
     client: &BoxClient,
     pool: &SqlitePool,
@@ -39,6 +45,7 @@ pub async fn download_and_record(
     relative_path: &str,
     root_index: i64,
     probe: &RootProbe<'_>,
+    listed: Option<&LocalEntry>,
 ) -> Result<()> {
     let dest = sync_path::local_path(probe.base_path, relative_path, probe.charset);
 
@@ -57,13 +64,33 @@ pub async fn download_and_record(
             .with_context(|| format!("Failed to create parent dir: {}", parent.display()))?;
     }
 
+    let local_sha1 = hash::sha1_of(&content);
+    let known_at = observed::known_since(chrono::Utc::now());
     let tmp_path = dest.with_extension("boxyncd.tmp");
     tokio::fs::write(&tmp_path, content)
         .await
         .with_context(|| format!("Failed to write temp file: {}", tmp_path.display()))?;
+    let tmp_meta = tokio::fs::metadata(&tmp_path).await?;
+    let changed = match listed {
+        Some(listed) => observed::changed_since(&dest, listed).await,
+        None => Ok(tokio::fs::symlink_metadata(&dest)
+            .await
+            .is_ok_and(|m| m.is_file())),
+    };
+    if !matches!(changed, Ok(false)) {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        changed?;
+        anyhow::bail!("{relative_path} changed locally during the download, not overwritten");
+    }
     tokio::fs::rename(&tmp_path, &dest)
         .await
         .with_context(|| format!("Failed to rename temp file to {}", dest.display()))?;
+    // The rename may change the ctime. An edit before this look shows in the
+    // size or the modification time.
+    let dest_ctime = tokio::fs::metadata(&dest)
+        .await
+        .ok()
+        .map(|m| observed::ctime(&m));
     probe.written().await;
 
     // Get the remote file metadata for DB recording
@@ -72,26 +99,25 @@ pub async fn download_and_record(
         .await
         .with_context(|| format!("Failed to get metadata for {box_id}"))?;
 
-    // Set local mtime to match Box's content_modified_at
-    if let Some(ref remote_mtime) = remote_file.content_modified_at {
-        set_file_mtime(&dest, remote_mtime)?;
-    }
-
-    // Compute local SHA-1
-    let local_sha1 = hash::compute_sha1(&dest).await?;
-
-    // Get local file metadata for mtime/size
-    let local_meta = tokio::fs::metadata(&dest).await?;
-    let local_mtime = {
-        use std::time::UNIX_EPOCH;
-        let dur = local_meta
-            .modified()?
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default();
-        chrono::DateTime::from_timestamp(dur.as_secs() as i64, dur.subsec_nanos())
-            .unwrap_or_default()
-            .to_rfc3339()
+    let written = LocalEntry {
+        relative_path: relative_path.to_string(),
+        is_dir: false,
+        sha1: Some(local_sha1.clone()),
+        size: tmp_meta.len(),
+        modified_at: observed::mtime(&tmp_meta).to_rfc3339(),
+        seen: dest_ctime.map(|ctime| Seen {
+            ctime,
+            known_at,
+            read: false,
+        }),
     };
+    // Set local mtime to match Box's content_modified_at
+    let set = match &remote_file.content_modified_at {
+        Some(time) => observed::set_time_if_unchanged(&dest, &written, time).await?,
+        None => None,
+    };
+    let (local_mtime, known_at) =
+        set.unwrap_or_else(|| (written.modified_at.clone(), known_at.to_rfc3339()));
 
     let entry = SyncEntry {
         id: 0, // ignored by upsert
@@ -106,9 +132,9 @@ pub async fn download_and_record(
         remote_version_id: remote_file.file_version.as_ref().map(|v| v.id.clone()),
         remote_modified_at: remote_file.content_modified_at.or(remote_file.modified_at),
         local_modified_at: Some(local_mtime),
-        local_size: Some(local_meta.len() as i64),
+        local_size: Some(written.size as i64),
         sync_status: "synced".into(),
-        last_sync_at: None, // set by upsert
+        last_sync_at: Some(known_at),
         last_error: None,
         retry_count: 0,
         trashed_at: None,

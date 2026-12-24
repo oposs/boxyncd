@@ -38,7 +38,14 @@ pub struct BoxClient {
     /// Gives the content of a file by its ID in place of Box.
     #[cfg(test)]
     pub(crate) test_content: std::sync::Mutex<Option<TestContent>>,
+    /// Runs while a call of `test_reads` or `test_writes` is answered, with
+    /// its text.
+    #[cfg(test)]
+    pub(crate) test_during: std::sync::Mutex<Option<TestDuring>>,
 }
+
+#[cfg(test)]
+pub(crate) type TestDuring = Box<dyn FnMut(&str) + Send>;
 
 #[cfg(test)]
 pub(crate) type TestContent = Box<dyn FnMut(&str) -> Vec<u8> + Send>;
@@ -68,12 +75,17 @@ impl BoxClient {
             test_refused_folders: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
             test_content: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            test_during: std::sync::Mutex::new(None),
         }
     }
 
     /// List a call that changes Box; false when the test does not stub them.
     #[cfg(test)]
     pub(crate) fn test_write(&self, call: String) -> bool {
+        if let Some(during) = self.test_during.lock().unwrap().as_mut() {
+            during(&call);
+        }
         match self.test_writes.lock().unwrap().as_mut() {
             Some(writes) => {
                 writes.push(call);

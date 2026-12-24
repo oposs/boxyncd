@@ -28,6 +28,11 @@ pub async fn compute_sha1(path: &Path) -> Result<String> {
     Ok(hex_encode(&hash))
 }
 
+/// SHA-1 of content in memory, in the form of `compute_sha1`.
+pub fn sha1_of(content: &[u8]) -> String {
+    hex_encode(&Sha1::digest(content))
+}
+
 fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

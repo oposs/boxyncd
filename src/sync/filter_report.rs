@@ -637,6 +637,7 @@ mod tests {
             sha1: sha.map(Into::into),
             size,
             modified_at: String::new(),
+            seen: None,
         }
     }
 
