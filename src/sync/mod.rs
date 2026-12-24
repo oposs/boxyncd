@@ -1842,9 +1842,10 @@ impl SyncEngine {
     /// have been moved to another place on Box since. A local file sent or
     /// recorded there would leave the root, and the next full pass of a two-way
     /// root would delete it locally as "deleted on Box". An upload-only root
-    /// would also trash a file added there as "new on Box". So Box has to
-    /// confirm the place first. Without that nothing changes and the next full
-    /// pass, which lists the real tree, decides.
+    /// would also trash a file added there as "new on Box". So Box is
+    /// asked for the place first. When it is another one or the request fails,
+    /// nothing changes and the next full pass, which lists the real tree,
+    /// decides. An answer without a usable path stops an upload-only root only.
     async fn event_action_allowed(
         &self,
         root_index: i64,
@@ -1990,7 +1991,14 @@ impl SyncEngine {
     /// `relative_path` is sent are still at their tracked paths in the Box
     /// folder of the root: its parent, or for a parent not yet on Box the
     /// folder the missing ones are created in.
+    ///
+    /// In a two-way root only a clear answer counts as no: the folder is gone,
+    /// in the trash or at another place. One that Box gives without a usable
+    /// path is passed over, or new files would wait for the next full pass
+    /// wherever Box does not show the folders above. An upload-only root needs
+    /// the confirmation, so there it is an error or a no.
     async fn receivers_in_root(&self, root_index: i64, relative_path: &str) -> Result<bool> {
+        let upload_only = self.config.sync[root_index as usize].is_upload_only();
         let root_folder = &self.config.sync[root_index as usize].box_folder_id;
         let mut last_tracked = (root_folder.clone(), "");
         let mut receivers = Vec::new();
@@ -2013,10 +2021,32 @@ impl SyncEngine {
             if folder.item_status.as_deref() == Some("trashed") {
                 return Ok(false);
             }
-            let Some(above) = &folder.path_collection else {
-                anyhow::bail!("Box did not tell where folder {folder_id} is");
+            let path = match &folder.path_collection {
+                None => Err(anyhow::anyhow!(
+                    "Box did not tell where folder {folder_id} is"
+                )),
+                Some(above) => match path_below_root(above, root_folder, &folder.name) {
+                    Ok(None)
+                        if !upload_only && above.entries.first().is_none_or(|f| f.id != "0") =>
+                    {
+                        Err(anyhow::anyhow!(
+                            "Box gave only a part of the path of folder {folder_id}"
+                        ))
+                    }
+                    path => path,
+                },
             };
-            let path = path_below_root(above, root_folder, &folder.name)?;
+            let path = match path {
+                Err(e) if !upload_only => {
+                    tracing::debug!(
+                        path = %relative_path,
+                        error = format!("{e:#}"),
+                        "place of the receiving folder not checked"
+                    );
+                    continue;
+                }
+                path => path?,
+            };
             if path.as_deref() != Some(*tracked_path) {
                 return Ok(false);
             }
@@ -5744,6 +5774,64 @@ mod guard_tests {
             f.local_change("d/sub").await;
             assert_eq!(f.writes(), Vec::<String>::new());
         }
+    }
+
+    /// Box answers, but the path of the receiving folder does not reach the
+    /// top or is missing. A two-way root sends the new file, as only a clear
+    /// answer holds it back; an upload-only root needs the confirmation.
+    #[tokio::test]
+    async fn new_file_event_with_an_incomplete_box_path() {
+        const NOT_FROM_TOP: Option<&[&str]> = Some(&["888"]);
+        for upload_only in [false, true] {
+            for above in [None, NOT_FROM_TOP] {
+                let f = MovedFixture::new(upload_only, "123").await;
+                std::fs::write(f.root.path().join("d/new.txt"), b"new").unwrap();
+                f.box_lists(vec![("fd", vec![])]);
+                f.place("fd", above);
+                f.local_change("d/new.txt").await;
+                let sent: &[&str] = if upload_only {
+                    &[]
+                } else {
+                    &["upload new.txt to fd"]
+                };
+                assert_eq!(f.writes(), sent, "{upload_only}, {above:?}");
+            }
+        }
+    }
+
+    /// What still holds a new file of a two-way root back: a clear answer for
+    /// one of two receiving folders, or no answer at all.
+    #[tokio::test]
+    async fn new_file_event_waits_for_a_clear_or_failed_answer() {
+        let incomplete: Option<&[&str]> = None;
+        // "d/sub" is not tracked, so "d" would receive it as well.
+        for (d, deep) in [(incomplete, OUTSIDE), (OUTSIDE, incomplete)] {
+            let f = MovedFixture::new(false, "123").await;
+            std::fs::create_dir_all(f.root.path().join("d/sub/deep")).unwrap();
+            std::fs::write(f.root.path().join("d/sub/deep/new.txt"), b"new").unwrap();
+            let mut row = folder_entry("d/sub/deep");
+            row.box_id = Some("fdeep".into());
+            state::upsert(&f.engine.pool, &row).await.unwrap();
+            f.box_lists(vec![("fdeep", vec![])]);
+            f.place("fd", deep);
+            {
+                let mut folders = f.engine.client.test_folder_info.lock().unwrap();
+                let folders = folders.as_mut().unwrap();
+                let mut folder = folders.remove("fd").unwrap();
+                (folder.id, folder.name) = ("fdeep".into(), "deep".into());
+                folders.insert("fdeep".into(), folder);
+            }
+            f.place("fd", d);
+            f.local_change("d/sub/deep/new.txt").await;
+            assert_eq!(f.writes(), Vec::<String>::new(), "{d:?}, {deep:?}");
+        }
+
+        let f = MovedFixture::new(false, "123").await;
+        std::fs::write(f.root.path().join("d/new.txt"), b"new").unwrap();
+        f.box_lists(vec![("fd", vec![])]);
+        *f.engine.client.test_folder_info.lock().unwrap() = None;
+        f.local_change("d/new.txt").await;
+        assert_eq!(f.writes(), Vec::<String>::new());
     }
 
     /// The folder is there, but holds nothing the walk takes.
