@@ -118,13 +118,15 @@ pub async fn get_by_path(
     root_index: i64,
     relative_path: &str,
 ) -> Result<Option<SyncEntry>> {
-    let row =
-        sqlx::query("SELECT * FROM sync_entries WHERE sync_root_index = ? AND relative_path = ? AND trashed_at IS NULL")
-            .bind(root_index)
-            .bind(relative_path)
-            .fetch_optional(pool)
-            .await
-            .context("Failed to fetch sync entry by path")?;
+    let row = sqlx::query(
+        "SELECT * FROM sync_entries \
+             WHERE sync_root_index = ? AND relative_path = ? AND trashed_at IS NULL",
+    )
+    .bind(root_index)
+    .bind(relative_path)
+    .fetch_optional(pool)
+    .await
+    .context("Failed to fetch sync entry by path")?;
 
     Ok(row.as_ref().map(SyncEntry::from_row))
 }
@@ -262,12 +264,15 @@ pub async fn get_by_box_id(
     root_index: i64,
     box_id: &str,
 ) -> Result<Option<SyncEntry>> {
-    let row = sqlx::query("SELECT * FROM sync_entries WHERE sync_root_index = ? AND box_id = ? AND trashed_at IS NULL")
-        .bind(root_index)
-        .bind(box_id)
-        .fetch_optional(pool)
-        .await
-        .context("Failed to fetch sync entry by box_id")?;
+    let row = sqlx::query(
+        "SELECT * FROM sync_entries \
+         WHERE sync_root_index = ? AND box_id = ? AND trashed_at IS NULL",
+    )
+    .bind(root_index)
+    .bind(box_id)
+    .fetch_optional(pool)
+    .await
+    .context("Failed to fetch sync entry by box_id")?;
 
     Ok(row.as_ref().map(SyncEntry::from_row))
 }

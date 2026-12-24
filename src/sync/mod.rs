@@ -2910,8 +2910,8 @@ impl SyncEngine {
                  \x20        {cli} resume --from-box\n\
                  \x20    (re-downloads missing files from Box, keeps any extra\n\
                  \x20     local files; refused if a present file has local edits.\n\
-                 \x20     Remove a symbolic link in the place of a folder first:\n\
-                 \x20     nothing is downloaded behind it.)\n\n\
+                 \x20     Remove a symbolic link in the place of a file or folder, or\n\
+                 \x20     a folder in the place of a file, first.)\n\n\
                  Neither option deletes anything on Box.\n"
             )
         };
@@ -3541,10 +3541,11 @@ pub(crate) async fn control_only_folder(
     has_control
 }
 
-/// Tracked paths whose item the local walk would not find, so that the next full pass deletes them on Box. The walk does not
-/// follow symbolic links: when folder "d" was replaced by a link, "d/a.txt"
-/// can still be opened, but counts as missing here. So does a path that holds
-/// a folder instead of the tracked file, or the other way round.
+/// Tracked paths whose item the local walk would not find, so that the next
+/// full pass deletes them on Box. The walk does not follow symbolic links: when
+/// folder "d" was replaced by a link, "d/a.txt" can still be opened, but counts
+/// as missing here. So does a path that holds a folder instead of the tracked
+/// file, or the other way round.
 ///
 /// Fails with the path and the error when that cannot be told for one of them.
 async fn paths_without_local_item(
@@ -8038,6 +8039,51 @@ mod guard_tests {
             let deletes = f.writes().iter().any(|w| w.starts_with("delete"));
             assert!(!deletes, "pass {pass}");
             assert_eq!(names_in(&target), ["t.txt"], "pass {pass}");
+        }
+    }
+
+    #[tokio::test]
+    async fn download_names_a_folder_in_the_place_of_the_file() {
+        let f = MovedFixture::new(false, "123").await;
+        f.delete_locally("d/t.txt");
+        std::fs::create_dir(f.root.path().join("d/t.txt")).unwrap();
+        f.place("ft", IN_D);
+        *f.engine.client.test_content.lock().unwrap() = Some(Box::new(|_| b"from box".to_vec()));
+        let action = super::SyncAction::Download {
+            relative_path: "d/t.txt".into(),
+            box_id: "ft".into(),
+        };
+        let local = f.engine.stat_local_entry(0, "d/t.txt").await.unwrap();
+        let out = f
+            .engine
+            .execute_single_action(0, &action, f.root.path(), None, local.as_ref())
+            .await;
+        let error = out.unwrap_err().to_string();
+        assert_eq!(error, "d/t.txt is a folder locally, not overwritten");
+        assert_eq!(names_in(&f.root.path().join("d")), ["t.txt"]);
+    }
+
+    /// These cases are documented: the check reads through the link.
+    #[tokio::test]
+    async fn resume_from_box_refuses_other_items_in_the_place_of_a_file() {
+        for case in ["broken link", "other content", "folder"] {
+            let f = MovedFixture::new(false, "123").await;
+            let outside = tempfile::tempdir().unwrap();
+            let target = replace_by_link(&f, "d/t.txt", outside.path());
+            let item = f.root.path().join("d/t.txt");
+            match case {
+                "broken link" => std::fs::remove_file(&target).unwrap(),
+                "other content" => std::fs::write(&target, b"other").unwrap(),
+                _ => {
+                    std::fs::remove_file(&item).unwrap();
+                    std::fs::create_dir(&item).unwrap();
+                }
+            }
+            state::suspend(&f.engine.pool, 0, "empty").await.unwrap();
+            match f.engine.resume_root_from_box(0).await.unwrap() {
+                super::ResumeReport::RefusedModified(paths) => assert_eq!(paths, ["d/t.txt"]),
+                other => panic!("{case}: {other:?}"),
+            }
         }
     }
 

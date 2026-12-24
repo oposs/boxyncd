@@ -77,15 +77,22 @@ pub async fn download_and_record(
         .await
         .with_context(|| format!("Failed to write temp file: {}", tmp_path.display()))?;
     let tmp_meta = tokio::fs::metadata(&tmp_path).await?;
-    let changed = match listed {
-        Some(listed) => observed::changed_since(&dest, listed).await,
-        None => Ok(tokio::fs::symlink_metadata(&dest)
-            .await
-            .is_ok_and(|m| m.is_file())),
+    let at_dest = tokio::fs::symlink_metadata(&dest).await;
+    let is_dir = at_dest.as_ref().is_ok_and(|m| m.is_dir());
+    let changed = match (listed, at_dest) {
+        _ if is_dir => Ok(true),
+        (Some(listed), _) => observed::changed_since(&dest, listed).await,
+        (None, Ok(meta)) => Ok(meta.is_file()),
+        (None, Err(e)) if sync_path::means_absent(&e) => Ok(false),
+        (None, Err(e)) => Err(e).with_context(|| format!("Cannot stat {}", dest.display())),
     };
     if !matches!(changed, Ok(false)) {
         let _ = tokio::fs::remove_file(&tmp_path).await;
         changed?;
+        anyhow::ensure!(
+            !is_dir,
+            "{relative_path} is a folder locally, not overwritten"
+        );
         anyhow::bail!("{relative_path} changed locally during the download, not overwritten");
     }
     tokio::fs::rename(&tmp_path, &dest)

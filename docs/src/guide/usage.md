@@ -124,8 +124,10 @@ For an [upload-only root](configuration.md#upload-only-roots) `resume --from-box
 and you'd rather boxyncd re-download it from Box. It's refused if a file that
 *is* present locally has been modified since the last sync, so you don't
 accidentally overwrite local edits — resolve those first, then retry. A symbolic
-link in the place of a file is replaced by the file from Box; the file it points
-to stays. Remove a link in the place of a folder first: boxyncd downloads nothing
+link in the place of a file is replaced by the file from Box, and the file it
+points to stays. When the link is broken or that file has other content, or when
+a folder has taken the place of the file, the path counts as modified: remove it
+first. Remove a link in the place of a folder first: boxyncd downloads nothing
 behind it, and each full sync logs `nothing is downloaded into this folder: it is a symbolic link`.
 
 If files of an upload-only root were deleted locally on purpose, accept them as

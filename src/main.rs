@@ -1283,8 +1283,8 @@ fn missing_refusal(cfg: &config::Config, root_index: usize, missing: &[String]) 
     } else {
         format!(
             "Restore the folder fully, or use `{}`. \
-             A symbolic link in the place of a file or folder counts as missing; \
-             remove one in the place of a folder first, nothing is downloaded behind it.",
+             A symbolic link in the place of a file or folder, and a folder in the place \
+             of a file, count as missing: remove them before `--from-box`.",
             from_box_command(cfg, Some(root))
         )
     };
@@ -1419,8 +1419,8 @@ mod tests {
             two_way[0],
             "refused: /b — 12 tracked file(s) still missing locally. \
              Restore the folder fully, or use `boxyncd resume --from-box /b`. \
-             A symbolic link in the place of a file or folder counts as missing; \
-             remove one in the place of a folder first, nothing is downloaded behind it."
+             A symbolic link in the place of a file or folder, and a folder in the place \
+             of a file, count as missing: remove them before `--from-box`."
         );
         let text = missing_refusal(&cfg, 1, &missing);
         let lines: Vec<&str> = text.lines().collect();
