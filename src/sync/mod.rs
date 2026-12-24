@@ -81,8 +81,13 @@ pub enum ResumeReport {
 pub enum DryRunPlan {
     /// The filter file is not confirmed yet, so the root syncs nothing.
     WaitsForFilter,
-    /// The actions a sync would take now.
-    Actions(Vec<SyncAction>),
+    Actions {
+        /// The actions a sync would take now.
+        actions: Vec<SyncAction>,
+        /// The symbolic links in the place of folders, for which the sync
+        /// leaves out downloads.
+        linked: Vec<String>,
+    },
 }
 
 /// Whether the missing paths of a suspended root can be accepted as deleted.
@@ -288,7 +293,10 @@ impl SyncEngine {
                         &skipped,
                     )
                     .await?;
-                Ok(DryRunPlan::Actions(plan.actions))
+                Ok(DryRunPlan::Actions {
+                    actions: plan.actions,
+                    linked: plan.linked,
+                })
             }
             .await;
 
@@ -448,6 +456,7 @@ impl SyncEngine {
         tracing::debug!(count = db_entries.len(), "DB entries loaded");
         let RootPlan {
             actions,
+            linked,
             local_tree,
             remote_tree,
         } = self
@@ -461,7 +470,9 @@ impl SyncEngine {
             )
             .await?;
         let mut outcome = if actions.is_empty() {
-            tracing::info!("everything in sync");
+            if linked.is_empty() {
+                tracing::info!("everything in sync");
+            }
             SyncOutcome::default()
         } else {
             tracing::info!(count = actions.len(), "actions to execute");
@@ -592,8 +603,10 @@ impl SyncEngine {
                 false
             });
         }
+        let (actions, linked) = leave_links_alone(root, actions, self.charset()).await;
         Ok(RootPlan {
             actions,
+            linked,
             local_tree,
             remote_tree,
         })
@@ -3243,6 +3256,64 @@ fn leave_unreadable_alone(
     reconciler::keep_unreadable(actions, unreadable, db_entries)
 }
 
+/// Drop the actions that would write behind a symbolic link in the place of a
+/// folder, and log each such link once. Returns the links as well. A path that
+/// cannot be checked keeps its action: the check before the write reports it.
+async fn leave_links_alone(
+    root: &SyncRoot,
+    actions: Vec<SyncAction>,
+    charset: sync_path::LegacyCharset,
+) -> (Vec<SyncAction>, Vec<String>) {
+    let mut left = Vec::new();
+    let mut links = std::collections::BTreeSet::new();
+    let mut checked: std::collections::HashMap<String, Option<String>> = Default::default();
+    for action in actions {
+        // No catch-all arm: a new action must be decided here.
+        let folder = match &action {
+            SyncAction::CreateLocalDir { relative_path } => relative_path,
+            SyncAction::Download { relative_path, .. }
+            | SyncAction::Conflict { relative_path, .. } => folder_of(relative_path),
+            // The walk found the local item, so no link was above it.
+            SyncAction::DeleteLocal { .. }
+            | SyncAction::Upload { .. }
+            | SyncAction::UploadVersion { .. }
+            | SyncAction::CreateRemoteDir { .. }
+            | SyncAction::RecordSynced { .. }
+            // These write nothing locally.
+            | SyncAction::DeleteRemote { .. }
+            | SyncAction::TrashRemote { .. }
+            | SyncAction::RemoveDbEntry { .. } => {
+                left.push(action);
+                continue;
+            }
+        };
+        let link = match checked.get(folder) {
+            Some(link) => link.clone(),
+            None => {
+                let link = symlink_on_path(&root.local_path, folder, charset)
+                    .await
+                    .unwrap_or_default();
+                checked.insert(folder.to_string(), link.clone());
+                link
+            }
+        };
+        match link {
+            Some(link) => {
+                links.insert(link);
+            }
+            None => left.push(action),
+        }
+    }
+    for link in &links {
+        tracing::warn!(
+            root = %root.local_path.display(),
+            path = %link,
+            "nothing is downloaded into this folder: it is a symbolic link"
+        );
+    }
+    (left, links.into_iter().collect())
+}
+
 /// Extract the relative path from a SyncAction, if applicable.
 fn action_path(action: &SyncAction) -> Option<&str> {
     match action {
@@ -3703,6 +3774,8 @@ impl std::error::Error for RootVanished {}
 /// What a pass over a root has to do, with the trees it was worked out from.
 struct RootPlan {
     actions: Vec<SyncAction>,
+    /// The symbolic links for which [`leave_links_alone`] dropped actions.
+    linked: Vec<String>,
     local_tree: Vec<LocalEntry>,
     remote_tree: Vec<RemoteEntry>,
 }
@@ -4801,6 +4874,10 @@ mod guard_tests {
 
     /// The log lines at level WARN and above that `run` writes.
     async fn warnings_of(run: impl Future<Output = bool>) -> String {
+        log_of(tracing::Level::WARN, run).await
+    }
+
+    async fn log_of<T>(level: tracing::Level, run: impl Future<Output = T>) -> String {
         #[derive(Clone, Default)]
         struct Buffer(Arc<std::sync::Mutex<Vec<u8>>>);
         impl std::io::Write for Buffer {
@@ -4815,7 +4892,7 @@ mod guard_tests {
         let buffer = Buffer::default();
         let writer = buffer.clone();
         let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::WARN)
+            .with_max_level(level)
             .with_ansi(false)
             .with_writer(move || writer.clone())
             .finish();
@@ -7904,6 +7981,66 @@ mod guard_tests {
         );
     }
 
+    /// What a sync does not do because of a link is not listed as an action,
+    /// and the preview still tells that something is left out.
+    #[tokio::test]
+    async fn plan_leaves_out_what_a_linked_folder_would_receive() {
+        let f = MovedFixture::new(false, "123").await;
+        let outside = tempfile::tempdir().unwrap();
+        let target = replace_by_link(&f, "d", outside.path());
+        std::fs::create_dir(f.root.path().join("e")).unwrap();
+        std::os::unix::fs::symlink(&target, f.root.path().join("e/link")).unwrap();
+        for path in ["d", "d/t.txt"] {
+            let row = state::get_by_path(&f.engine.pool, 0, path).await.unwrap();
+            state::delete_entry(&f.engine.pool, row.unwrap().id)
+                .await
+                .unwrap();
+        }
+        let file = |id: &str, name: &str| {
+            let mut item = box_item("file", name);
+            (item.id, item.sha1) = (id.into(), Some("x".into()));
+            item
+        };
+        let keep = crate::util::hash::compute_sha1(&f.root.path().join("keep.txt"))
+            .await
+            .unwrap();
+        let mut keep_item = file("fk", "keep.txt");
+        keep_item.sha1 = Some(keep);
+        let lists = [
+            (
+                "123",
+                vec![box_folder("fd", "d"), box_folder("fe", "e"), keep_item],
+            ),
+            ("fd", vec![file("ft", "t.txt"), box_folder("fs", "sub")]),
+            ("fs", vec![file("fx", "x.txt")]),
+            ("fe", vec![box_folder("fl", "link")]),
+            ("fl", vec![file("fy", "y.txt")]),
+        ];
+        for pass in 1..=3 {
+            f.box_lists(lists.to_vec());
+            let plan = f.engine.dry_run().await.remove(0).1.unwrap();
+            let super::DryRunPlan::Actions { actions, linked } = plan else {
+                panic!("{plan:?}")
+            };
+            let mut paths: Vec<_> = actions.iter().filter_map(super::action_path).collect();
+            paths.sort();
+            // The first pass records what both sides have.
+            let expected: &[&str] = if pass == 1 { &["e", "keep.txt"] } else { &[] };
+            assert_eq!(paths, expected, "pass {pass}");
+            assert_eq!(linked, ["d", "e/link"], "pass {pass}");
+
+            let log = log_of(tracing::Level::INFO, f.full_pass(&lists)).await;
+            let warnings = log.lines().filter(|l| l.contains("it is a symbolic link"));
+            assert_eq!(warnings.count(), 2, "{log}");
+            assert!(!log.contains("ERROR"), "{log}");
+            assert!(!log.contains("everything in sync"), "{log}");
+            assert_eq!(f.tracked().await, ["e", "keep.txt"], "pass {pass}");
+            let deletes = f.writes().iter().any(|w| w.starts_with("delete"));
+            assert!(!deletes, "pass {pass}");
+            assert_eq!(names_in(&target), ["t.txt"], "pass {pass}");
+        }
+    }
+
     /// Only folders below the root count: the root itself may be a link.
     #[tokio::test]
     async fn a_root_that_is_a_link_syncs() {
@@ -9047,7 +9184,9 @@ mod guard_tests {
         *engine.client.test_folders.lock().unwrap() =
             Some([("123".into(), vec![box_item("file", "box-only.txt")])].into());
 
-        let super::DryRunPlan::Actions(plan) = engine.dry_run().await.remove(0).1.unwrap() else {
+        let super::DryRunPlan::Actions { actions: plan, .. } =
+            engine.dry_run().await.remove(0).1.unwrap()
+        else {
             panic!("the root has no filter file to wait for");
         };
         assert!(

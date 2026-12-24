@@ -1331,7 +1331,7 @@ mod tests {
         assert!(line("(top level)").contains("1 file    100 B"));
 
         // The pass that follows moves just these.
-        let crate::sync::DryRunPlan::Actions(actions) =
+        let crate::sync::DryRunPlan::Actions { actions, .. } =
             f.engine.dry_run().await.remove(0).1.unwrap()
         else {
             panic!("the filter is confirmed");

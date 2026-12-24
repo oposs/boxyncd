@@ -61,6 +61,7 @@ Validates your setup without making any changes. In the preview, `del-remote` li
 - Tests Box API connectivity (calls `/users/me`)
 - Checks access to each configured Box folder
 - Previews what sync actions would be taken (walks both trees and runs the reconciler read-only)
+- Prints a `skipped` line for each symbolic link in the place of a Box folder: a sync downloads nothing behind it
 - For a root that waits for a confirmation of its filter file, prints that it waits and the path of the report
 
 Exits with code 0 if everything passes and there is nothing to sync (or only shows pending actions), or code 1 if any check fails.
@@ -125,7 +126,7 @@ and you'd rather boxyncd re-download it from Box. It's refused if a file that
 accidentally overwrite local edits — resolve those first, then retry. A symbolic
 link in the place of a file is replaced by the file from Box; the file it points
 to stays. Remove a link in the place of a folder first: boxyncd downloads nothing
-behind it, and the log shows `the folder … is a symbolic link`.
+behind it, and each full sync logs `nothing is downloaded into this folder: it is a symbolic link`.
 
 If files of an upload-only root were deleted locally on purpose, accept them as
 deleted:

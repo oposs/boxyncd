@@ -1023,15 +1023,8 @@ async fn run_dry_run(cfg: &config::Config) -> i32 {
                     Ok(sync::DryRunPlan::WaitsForFilter) => {
                         println!("  Sync preview:  {}", waiting_preview(root));
                     }
-                    Ok(sync::DryRunPlan::Actions(actions)) if actions.is_empty() => {
-                        println!("  Sync preview:  up to date");
-                    }
-                    Ok(sync::DryRunPlan::Actions(actions)) => {
-                        println!("  Sync preview:  {} action(s)", actions.len());
-                        for action in actions {
-                            let (verb, path) = describe_action(action);
-                            println!("    {verb:<12} {path}");
-                        }
+                    Ok(sync::DryRunPlan::Actions { actions, linked }) => {
+                        println!("  Sync preview:  {}", actions_preview(actions, linked));
                     }
                     Err(e) => {
                         println!("  Sync preview:  FAIL ({e:#})");
@@ -1314,6 +1307,26 @@ fn resume_commands(cfg: &config::Config, root_index: usize) -> String {
     format!("{cli} resume   (or: {other})")
 }
 
+/// The preview of a root that syncs. A root with `linked` folders is never up
+/// to date: what Box has for them is not downloaded.
+fn actions_preview(actions: &[sync::reconciler::SyncAction], linked: &[String]) -> String {
+    if actions.is_empty() && linked.is_empty() {
+        return "up to date".into();
+    }
+    let mut text = format!("{} action(s)", actions.len());
+    for action in actions {
+        let (verb, path) = describe_action(action);
+        text.push_str(&format!("\n    {verb:<12} {path}"));
+    }
+    for link in linked {
+        text.push_str(&format!(
+            "\n    {:<12} {link} (symbolic link, nothing is downloaded behind it)",
+            "skipped"
+        ));
+    }
+    text
+}
+
 /// Return a human-readable (verb, path) pair for a sync action.
 fn describe_action(action: &sync::reconciler::SyncAction) -> (&'static str, &str) {
     use sync::reconciler::SyncAction;
@@ -1425,6 +1438,25 @@ mod tests {
         // Nothing is cut off up to ten paths.
         let text = missing_refusal(&cfg, 1, &missing[..10]);
         assert_eq!(text.lines().count(), 11, "{text}");
+    }
+
+    #[test]
+    fn preview_names_linked_folders() {
+        use sync::reconciler::SyncAction;
+        let linked = ["d".to_string()];
+        let skipped = "    skipped      d (symbolic link, nothing is downloaded behind it)";
+        assert_eq!(actions_preview(&[], &[]), "up to date");
+        assert_eq!(
+            actions_preview(&[], &linked),
+            format!("0 action(s)\n{skipped}")
+        );
+        let mkdir = [SyncAction::CreateLocalDir {
+            relative_path: "n".into(),
+        }];
+        assert_eq!(
+            actions_preview(&mkdir, &linked),
+            format!("1 action(s)\n    mkdir        n\n{skipped}")
+        );
     }
 
     #[test]
