@@ -62,6 +62,7 @@ Validates your setup without making any changes. In the preview, `del-remote` li
 - Checks access to each configured Box folder
 - Previews what sync actions would be taken (walks both trees and runs the reconciler read-only)
 - Prints a `skipped` line for each symbolic link in the place of a Box folder: a sync downloads nothing behind it
+- For a root that syncs both ways, prints a `skipped` line for each symbolic link or special file in the place of a synced file or folder: a sync changes nothing for it on either side
 - For a root that waits for a confirmation of its filter file, prints that it waits and the path of the report
 
 Exits with code 0 if everything passes and there is nothing to sync (or only shows pending actions), or code 1 if any check fails.
@@ -264,6 +265,15 @@ When you delete a file in the Box web UI or app, Box moves it to its own Trash B
 ### Timestamp Syncing
 
 boxyncd preserves file timestamps across both sides. Downloaded files keep the remote `content_modified_at` as their local modification time. On the first sync after upgrading to v0.6.0+, boxyncd consolidates timestamps: for each file it picks the older timestamp and pushes it to whichever side is newer, so both local and remote end up with a consistent modification time.
+
+### Symbolic Links
+
+boxyncd does not sync symbolic links and special files such as sockets. When one takes the place of a synced file or folder in a root that syncs both ways, boxyncd changes nothing for that item and everything below it, neither locally nor on Box. Each full sync logs `a symbolic link or special file is in the place of this synced item`.
+
+- Remove the link, and the item counts as deleted locally: boxyncd deletes it on Box.
+- Put the item back in place of the link, and it syncs as before.
+
+In an [upload-only root](configuration.md#upload-only-roots) the item counts as deleted at once.
 
 ### Conflict Resolution
 

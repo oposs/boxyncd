@@ -102,6 +102,9 @@ impl BoxClient {
     pub async fn get_folder_info(&self, folder_id: &str) -> Result<BoxFolder> {
         #[cfg(test)]
         if let Some(infos) = self.test_folder_info.lock().unwrap().as_ref() {
+            if let Some(during) = self.test_during.lock().unwrap().as_mut() {
+                during(&format!("folder {folder_id}"));
+            }
             self.test_reads
                 .lock()
                 .unwrap()

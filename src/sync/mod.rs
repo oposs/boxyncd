@@ -87,6 +87,9 @@ pub enum DryRunPlan {
         /// The symbolic links in the place of folders, for which the sync
         /// leaves out downloads.
         linked: Vec<String>,
+        /// Tracked paths of a two-way root where a symbolic link or a special
+        /// file is now. Nothing changes at and below them on either side.
+        replaced: Vec<String>,
     },
 }
 
@@ -299,6 +302,7 @@ impl SyncEngine {
                 Ok(DryRunPlan::Actions {
                     actions: plan.actions,
                     linked: plan.linked,
+                    replaced: plan.replaced,
                 })
             }
             .await;
@@ -460,6 +464,7 @@ impl SyncEngine {
         let RootPlan {
             actions,
             linked,
+            replaced,
             local_tree,
             remote_tree,
         } = self
@@ -473,7 +478,7 @@ impl SyncEngine {
             )
             .await?;
         let mut outcome = if actions.is_empty() {
-            if linked.is_empty() {
+            if linked.is_empty() && replaced.is_empty() {
                 tracing::info!("everything in sync");
             }
             SyncOutcome::default()
@@ -563,10 +568,12 @@ impl SyncEngine {
             );
         }
 
+        let replaced = walk.replaced_items(root, local_filter, db_entries);
         let LocalWalk {
             entries: mut local_tree,
             unsynced: local_unsynced,
             unreadable,
+            ..
         } = walk;
         local_filter.prune_pass_through(&mut local_tree, &mut remote_tree);
         reconciler::prune_unsynced_only_dirs(
@@ -591,7 +598,18 @@ impl SyncEngine {
             db_entries,
             root.direction(),
         ));
-        let mut actions = leave_unreadable_alone(root, actions, &unreadable, db_entries);
+        let actions = leave_unreadable_alone(root, actions, &unreadable, db_entries);
+        let mut actions = reconciler::keep_unreadable(actions, &replaced, db_entries);
+        let mut replaced: Vec<String> = replaced.into_iter().collect();
+        replaced.sort();
+        for path in &replaced {
+            tracing::warn!(
+                root = %root.local_path.display(),
+                path = %path,
+                "a symbolic link or special file is in the place of this synced item, \
+                 nothing is changed for it here or on Box"
+            );
+        }
         if !trusted {
             // Only the folders that lead to the filter file can be tracked
             // here. With the share not mounted they look deleted.
@@ -610,6 +628,7 @@ impl SyncEngine {
         Ok(RootPlan {
             actions,
             linked,
+            replaced,
             local_tree,
             remote_tree,
         })
@@ -881,6 +900,20 @@ impl SyncEngine {
                 if meta.is_symlink() {
                     tracing::debug!(path = %path.display(), "skipping symlink");
                     walk.unsynced.insert(dir_rel.clone());
+                    // The UTF-8 twin of a legacy name is what syncs at the path.
+                    let (key_name, converted) =
+                        sync_path::name_to_key(&entry.file_name(), self.charset());
+                    let has_twin = converted
+                        && tokio::fs::symlink_metadata(dir.join(&key_name))
+                            .await
+                            .is_ok();
+                    if !has_twin {
+                        walk.not_followed.insert(sync_path::relative_path(
+                            base_path,
+                            &path,
+                            self.charset(),
+                        )?);
+                    }
                     continue;
                 }
 
@@ -979,6 +1012,7 @@ impl SyncEngine {
                 } else {
                     // A socket, FIFO or device: never synced.
                     walk.unsynced.insert(dir_rel.clone());
+                    walk.not_followed.insert(relative);
                 }
             }
 
@@ -1096,6 +1130,13 @@ impl SyncEngine {
                 "refused: only an upload-only root trashes Box items that never sync"
             );
             return Ok(SyncOutcome::default());
+        }
+
+        // The link or special file can be newer than the decision.
+        if let Some(path) = action_path(action)
+            && let Some(item) = self.replaced_item(root_index, path).await?
+        {
+            anyhow::bail!("nothing changed: {item} is a symbolic link or special file");
         }
 
         // The local item of the action as it was listed.
@@ -1700,6 +1741,13 @@ impl SyncEngine {
             tracing::debug!(path = %relative_path, ?verdict, "filtered, skipping targeted sync");
             return Ok(false);
         }
+        if let Some(item) = self.replaced_item(root_index, relative_path).await? {
+            tracing::info!(
+                path = %relative_path,
+                "nothing changed: {item} is a symbolic link or special file"
+            );
+            return Ok(false);
+        }
         // The walk of a full pass does not follow links. A row recorded for a
         // path behind one would look deleted locally to the next pass.
         if let Some(link) =
@@ -1724,6 +1772,28 @@ impl SyncEngine {
             return Ok(false);
         }
         Ok(true)
+    }
+
+    /// The first path at or above `relative_path` where a symbolic link or a
+    /// special file is in the place of something tracked: what
+    /// [`LocalWalk::replaced_items`] is for a pass. Fails when that cannot be
+    /// told.
+    async fn replaced_item(&self, root_index: i64, relative_path: &str) -> Result<Option<String>> {
+        let root = &self.config.sync[root_index as usize];
+        if root.is_upload_only() {
+            return Ok(None);
+        }
+        let Some(item) = unsynced_on_path(&root.local_path, relative_path, self.charset()).await?
+        else {
+            return Ok(None);
+        };
+        let tracked = state::get_by_path(&self.pool, root_index, &item)
+            .await?
+            .is_some()
+            || !state::get_below(&self.pool, root_index, &item)
+                .await?
+                .is_empty();
+        Ok(tracked.then_some(item))
     }
 
     // ── Targeted (per-file) sync ────────────────────────────────────
@@ -2739,6 +2809,13 @@ impl SyncEngine {
         retry: bool,
     ) -> Result<bool> {
         let rel = &entry.relative_path;
+        if let Some(item) = self.replaced_item(entry.sync_root_index, rel).await? {
+            tracing::warn!(
+                path = %rel,
+                "kept on Box: {item} is a symbolic link or special file locally"
+            );
+            return Ok(false);
+        }
         let full_path = sync_path::local_path(base_path, rel, self.charset());
         match tokio::fs::symlink_metadata(&full_path).await {
             Ok(_) => {
@@ -3437,6 +3514,30 @@ async fn symlink_on_path(
     Ok(None)
 }
 
+/// The first path among `rel` and the folders above it where neither a folder
+/// nor a regular file is, but something that never syncs: a symbolic link or a
+/// special file. Fails when that cannot be told.
+async fn unsynced_on_path(
+    base_path: &Path,
+    rel: &str,
+    charset: sync_path::LegacyCharset,
+) -> Result<Option<String>> {
+    let above = rel.match_indices('/').map(|(end, _)| &rel[..end]);
+    for path in above.chain([rel]) {
+        let full = sync_path::local_path(base_path, path, charset);
+        match tokio::fs::symlink_metadata(&full).await {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(meta) if meta.is_file() => return Ok(None),
+            Ok(_) => return Ok(Some(path.to_string())),
+            Err(e) if means_absent(&e) => return Ok(None),
+            Err(e) => {
+                return Err(e).with_context(|| format!("Cannot stat {}", full.display()));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// To be called directly before a local write in `folder`: an error when it is
 /// or lies behind a symbolic link. The file would land outside the root, and
 /// its row would make the next pass delete it on Box.
@@ -3549,8 +3650,9 @@ pub(crate) async fn control_only_folder(
     has_control
 }
 
-/// Tracked paths whose item the local walk would not find, so that the next
-/// full pass deletes them on Box. The walk does not follow symbolic links: when
+/// Tracked paths whose item the local walk would not find. The next full pass
+/// deletes them on Box, except for a link in a two-way root, where they do not
+/// sync until it is gone. The walk does not follow symbolic links: when
 /// folder "d" was replaced by a link, "d/a.txt" can still be opened, but counts
 /// as missing here. So does a path that holds a folder instead of the tracked
 /// file, or the other way round.
@@ -3626,6 +3728,45 @@ pub(crate) struct LocalWalk {
     unsynced: UnsyncedDirs,
     /// Paths that exist but could not be read.
     unreadable: HashSet<String>,
+    /// Paths of symbolic links and special files.
+    not_followed: HashSet<String>,
+}
+
+impl LocalWalk {
+    /// The paths of a two-way root where a symbolic link or a special file is
+    /// in the place of something tracked. The item is not there, but nobody
+    /// deleted it either, so nothing may change at and below such a path. A
+    /// path that `filter` leaves out no longer syncs and is not among them. An
+    /// upload-only root has none: Box follows the disk there.
+    fn replaced_items(
+        &self,
+        root: &SyncRoot,
+        filter: &PathFilter,
+        db_entries: &[SyncEntry],
+    ) -> HashSet<String> {
+        if root.is_upload_only() || self.not_followed.is_empty() {
+            return HashSet::new();
+        }
+        // Whether it is a folder, by path. A kept file can have a row while
+        // its folder has none.
+        let mut tracked: std::collections::HashMap<&str, bool> = Default::default();
+        for entry in db_entries {
+            let rel = entry.relative_path.as_str();
+            tracked.insert(rel, entry.entry_type == "folder");
+            for (end, _) in rel.match_indices('/') {
+                tracked.entry(&rel[..end]).or_insert(true);
+            }
+        }
+        self.not_followed
+            .iter()
+            .filter(|path| {
+                tracked
+                    .get(path.as_str())
+                    .is_some_and(|is_dir| filter.allows(path, *is_dir))
+            })
+            .cloned()
+            .collect()
+    }
 }
 
 /// The folders on the way to the filter file that are on the disk now, as real
@@ -3785,6 +3926,8 @@ struct RootPlan {
     actions: Vec<SyncAction>,
     /// The symbolic links for which [`leave_links_alone`] dropped actions.
     linked: Vec<String>,
+    /// See [`DryRunPlan::Actions`].
+    replaced: Vec<String>,
     local_tree: Vec<LocalEntry>,
     remote_tree: Vec<RemoteEntry>,
 }
@@ -8007,7 +8150,10 @@ mod guard_tests {
         f.full_pass(&[("123", vec![])]).await;
         assert_eq!(names_in(&target), ["empty", "x.txt"]);
         assert_eq!(names_in(&f.root.path().join("d")), ["sub"]);
-        assert!(!f.tracked().await.iter().any(|p| p.starts_with('d')));
+        // The rows at the link stay until the user removes it.
+        let mut rows = f.tracked().await;
+        rows.retain(|p| p.starts_with('d'));
+        assert_eq!(rows, ["d/sub", "d/sub/empty", "d/sub/x.txt"]);
         assert!(
             !f.writes()
                 .iter()
@@ -8053,7 +8199,10 @@ mod guard_tests {
         for pass in 1..=3 {
             f.box_lists(lists.to_vec());
             let plan = f.engine.dry_run().await.remove(0).1.unwrap();
-            let super::DryRunPlan::Actions { actions, linked } = plan else {
+            let super::DryRunPlan::Actions {
+                actions, linked, ..
+            } = plan
+            else {
                 panic!("{plan:?}")
             };
             let mut paths: Vec<_> = actions.iter().filter_map(super::action_path).collect();
@@ -8472,6 +8621,259 @@ mod guard_tests {
         *c.f.engine.client.test_content.lock().unwrap() = Some(Box::new(|_| b"again".to_vec()));
         c.pass(None).await;
         assert_eq!(std::fs::read(c.dir.join("t.txt")).unwrap(), b"from box");
+    }
+
+    /// A two-way root that syncs "d/t.txt" and "keep.txt". A link or a special
+    /// file is in the place of `path`; the item itself is in `outside`.
+    async fn replaced_item(
+        upload_only: bool,
+        path: &str,
+        link: bool,
+    ) -> (MovedFixture, tempfile::TempDir) {
+        let f = MovedFixture::new(upload_only, "123").await;
+        let sha1 = Some(crate::util::hash::sha1_of(b"t"));
+        for (path, id, content) in [("d/t.txt", "ft", b"t"), ("keep.txt", "fk", b"k")] {
+            let mut row = entry(path);
+            row.box_id = Some(id.into());
+            row.local_sha1 = Some(crate::util::hash::sha1_of(content));
+            row.remote_sha1 = row.local_sha1.clone();
+            state::upsert(&f.engine.pool, &row).await.unwrap();
+        }
+        f.place("fd", IN_ROOT);
+        f.place("ft", IN_D);
+        {
+            let mut files = f.engine.client.test_files.lock().unwrap();
+            files.as_mut().unwrap().get_mut("ft").unwrap().sha1 = sha1;
+        }
+        *f.engine.client.test_content.lock().unwrap() = Some(Box::new(|_| b"from box".to_vec()));
+        let outside = tempfile::tempdir().unwrap();
+        let target = replace_by_link(&f, path, outside.path());
+        if !link {
+            let item = f.root.path().join(path);
+            std::fs::remove_file(&item).unwrap();
+            make_unsynced(&item, false);
+        }
+        if target.is_dir() {
+            std::fs::write(target.join("mine.txt"), b"m").unwrap();
+        }
+        (f, outside)
+    }
+
+    /// The Box folders of `replaced_item`: "d" with "t.txt" that has this
+    /// checksum and, for a changed one, the new file "new.txt".
+    fn box_with_d(
+        t_sha1: Option<&str>,
+    ) -> Vec<(&'static str, Vec<crate::box_api::types::BoxItem>)> {
+        let file = |id: &str, name: &str, sha1: &str| {
+            let mut item = box_item("file", name);
+            (item.id, item.sha1) = (id.into(), Some(sha1.into()));
+            item
+        };
+        let unchanged = crate::util::hash::sha1_of(b"t");
+        let sha1 = t_sha1.unwrap_or(&unchanged);
+        let mut in_d = vec![file("ft", "t.txt", sha1)];
+        if t_sha1.is_some() {
+            in_d.push(file("fn", "new.txt", FROM_BOX));
+        }
+        let keep = file("fk", "keep.txt", &crate::util::hash::sha1_of(b"k"));
+        vec![("123", vec![box_folder("fd", "d"), keep]), ("fd", in_d)]
+    }
+
+    fn box_without_d() -> Vec<(&'static str, Vec<crate::box_api::types::BoxItem>)> {
+        let mut lists = box_with_d(None);
+        lists[0].1.remove(0);
+        lists.truncate(1);
+        lists
+    }
+
+    /// While a link or a special file is in the place of a synced item, nothing
+    /// changes for it on either side, whatever Box has; the rest syncs.
+    #[tokio::test]
+    async fn pass_leaves_a_replaced_item_alone() {
+        for (path, link) in [
+            ("d", true),
+            ("d", false),
+            ("d/t.txt", true),
+            ("d/t.txt", false),
+        ] {
+            for (on_box, lists) in [
+                ("unchanged", box_with_d(None)),
+                ("changed", box_with_d(Some(FROM_BOX))),
+                ("deleted", box_without_d()),
+            ] {
+                let case = format!("{path}, link {link}, {on_box}");
+                let (f, outside) = replaced_item(false, path, link).await;
+                // A row that is there without the one of its folder.
+                if path == "d" && on_box == "deleted" {
+                    let row = state::get_by_path(&f.engine.pool, 0, "d").await.unwrap();
+                    state::delete_entry(&f.engine.pool, row.unwrap().id)
+                        .await
+                        .unwrap();
+                }
+                let before = f.tracked().await;
+                f.place("fn", IN_D);
+                for pass in 1..=2 {
+                    f.box_lists(lists.clone());
+                    let plan = f.engine.dry_run().await.remove(0).1.unwrap();
+                    let super::DryRunPlan::Actions {
+                        actions,
+                        linked,
+                        replaced,
+                    } = plan
+                    else {
+                        panic!("{plan:?}")
+                    };
+                    let new_file = path != "d" && on_box == "changed" && pass == 1;
+                    let paths: Vec<_> = actions.iter().filter_map(super::action_path).collect();
+                    let expected: &[&str] = if new_file { &["d/new.txt"] } else { &[] };
+                    assert_eq!(paths, expected, "{case}: {actions:?}");
+                    assert_eq!(actions.len(), expected.len(), "{case}: {actions:?}");
+                    assert_eq!(
+                        (linked, replaced),
+                        (vec![], vec![path.to_string()]),
+                        "{case}"
+                    );
+
+                    let log = log_of(tracing::Level::INFO, f.full_pass(&lists)).await;
+                    let warnings = log.lines().filter(|l| l.contains("WARN")).count();
+                    assert_eq!(warnings, 1, "{case}: {log}");
+                    assert!(!log.contains("ERROR"), "{case}: {log}");
+                    assert!(!log.contains("everything in sync"), "{case}: {log}");
+                    assert_eq!(f.writes(), Vec::<String>::new(), "{case}");
+                }
+                let mut rows = f.tracked().await;
+                rows.retain(|p| p != "d/new.txt");
+                assert_eq!(rows, before, "{case}");
+                let item = f.root.path().join(path).symlink_metadata().unwrap();
+                assert!(!item.is_dir() && !item.is_file(), "{case}");
+                let target = outside.path().join("target");
+                if path == "d" {
+                    assert_eq!(names_in(&target), ["mine.txt", "t.txt"], "{case}");
+                } else {
+                    assert_eq!(std::fs::read(&target).unwrap(), b"t", "{case}");
+                }
+            }
+        }
+    }
+
+    /// Without the link the item counts as deleted; once it is back it syncs.
+    #[tokio::test]
+    async fn replaced_item_syncs_again_without_the_link() {
+        for (path, deleted) in [
+            ("d", ["delete file ft", "delete folder fd"].as_slice()),
+            ("d/t.txt", &["delete file ft"]),
+        ] {
+            for back in [false, true] {
+                let (f, outside) = replaced_item(false, path, true).await;
+                f.full_pass(&box_with_d(None)).await;
+                let item = f.root.path().join(path);
+                std::fs::remove_file(&item).unwrap();
+                if back {
+                    std::fs::rename(outside.path().join("target"), &item).unwrap();
+                    f.full_pass(&box_with_d(None)).await;
+                    let mine = f.writes();
+                    let expected: &[&str] = if path == "d" {
+                        &["upload mine.txt to fd"]
+                    } else {
+                        &[]
+                    };
+                    assert_eq!(mine, expected, "{path}");
+                    std::fs::write(f.root.path().join("d/t.txt"), b"edited").unwrap();
+                    f.local_change("d/t.txt").await;
+                    assert_eq!(f.writes(), ["upload version ft"], "{path}");
+                } else {
+                    f.full_pass(&box_with_d(None)).await;
+                    assert_eq!(f.writes(), deleted, "{path}");
+                    assert!(!f.tracked().await.contains(&"d/t.txt".into()));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn events_leave_a_replaced_item_alone() {
+        for (path, link) in [
+            ("d", true),
+            ("d", false),
+            ("d/t.txt", true),
+            ("d/t.txt", false),
+        ] {
+            let case = format!("{path}, link {link}");
+            let (f, outside) = replaced_item(false, path, link).await;
+            let before = f.rows().await;
+            f.box_lists(box_with_d(None));
+            for event in [path, "d/t.txt"] {
+                f.local_change(event).await;
+                assert_eq!(f.writes(), Vec::<String>::new(), "{case}: {event}");
+            }
+            {
+                let mut files = f.engine.client.test_files.lock().unwrap();
+                files.as_mut().unwrap().get_mut("ft").unwrap().sha1 = Some(FROM_BOX.into());
+            }
+            f.box_change("ft", "t.txt").await;
+            for id in ["ft", "fd"] {
+                // The folder "d" itself is synced as before.
+                if id == "ft" || path == "d" {
+                    let event = box_trash_event(id);
+                    f.engine.sync_remote_change(0, &event).await.unwrap();
+                }
+            }
+            assert_eq!(f.writes(), Vec::<String>::new(), "{case}");
+            assert_eq!(f.rows().await, before, "{case}");
+            let item = f.root.path().join(path).symlink_metadata().unwrap();
+            assert!(!item.is_dir() && !item.is_file(), "{case}");
+            assert!(outside.path().join("target").exists());
+        }
+    }
+
+    /// The link gets there after the look at the local path.
+    #[tokio::test]
+    async fn item_replaced_during_an_event_stays_on_box() {
+        for (path, during, expected) in [
+            ("d/t.txt", "file ft", [].as_slice()),
+            ("d", "folder fd", &[]),
+            // Between the deletes of the files in the folder.
+            (
+                "d",
+                "delete file fa",
+                &["delete file fa", "delete folder fd"],
+            ),
+        ] {
+            let (f, outside) = replaced_item(false, path, true).await;
+            let item = f.root.path().join(path);
+            std::fs::remove_file(&item).unwrap();
+            let mut row = entry("d/a.txt");
+            row.box_id = Some("fa".into());
+            state::upsert(&f.engine.pool, &row).await.unwrap();
+            let empty = outside.path().join("empty");
+            std::fs::create_dir(&empty).unwrap();
+            let during = during.to_string();
+            *f.engine.client.test_during.lock().unwrap() = Some(Box::new(move |call| {
+                if call == during {
+                    let _ = std::os::unix::fs::symlink(&empty, &item);
+                }
+            }));
+            let _ = f.engine.sync_local_change(0, path).await;
+            assert!(f.root.path().join(path).is_symlink(), "{path}");
+            assert_eq!(f.writes(), expected, "{path}");
+            assert!(f.tracked().await.contains(&"d/t.txt".to_string()));
+        }
+    }
+
+    /// An upload-only root and a path that the rules leave out do not change:
+    /// the first deletes the item on Box, the second drops its row.
+    #[tokio::test]
+    async fn replaced_items_without_protection() {
+        let (f, _outside) = replaced_item(true, "d/t.txt", true).await;
+        f.full_pass(&box_with_d(None)).await;
+        assert_eq!(f.writes(), ["delete file ft"]);
+
+        let (mut f, _outside) = replaced_item(false, "d/t.txt", true).await;
+        f.engine.config.sync[0].exclude = vec!["d/t.txt".into()];
+        let log = log_of(tracing::Level::INFO, f.full_pass(&box_with_d(None))).await;
+        assert!(!log.contains("WARN"), "{log}");
+        assert_eq!(f.writes(), Vec::<String>::new());
+        assert_eq!(f.tracked().await, ["d", "keep.txt"]);
     }
 
     /// Only folders below the root count: the root itself may be a link.

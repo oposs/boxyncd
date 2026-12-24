@@ -1023,8 +1023,15 @@ async fn run_dry_run(cfg: &config::Config) -> i32 {
                     Ok(sync::DryRunPlan::WaitsForFilter) => {
                         println!("  Sync preview:  {}", waiting_preview(root));
                     }
-                    Ok(sync::DryRunPlan::Actions { actions, linked }) => {
-                        println!("  Sync preview:  {}", actions_preview(actions, linked));
+                    Ok(sync::DryRunPlan::Actions {
+                        actions,
+                        linked,
+                        replaced,
+                    }) => {
+                        println!(
+                            "  Sync preview:  {}",
+                            actions_preview(actions, linked, replaced)
+                        );
                     }
                     Err(e) => {
                         println!("  Sync preview:  FAIL ({e:#})");
@@ -1307,10 +1314,14 @@ fn resume_commands(cfg: &config::Config, root_index: usize) -> String {
     format!("{cli} resume   (or: {other})")
 }
 
-/// The preview of a root that syncs. A root with `linked` folders is never up
-/// to date: what Box has for them is not downloaded.
-fn actions_preview(actions: &[sync::reconciler::SyncAction], linked: &[String]) -> String {
-    if actions.is_empty() && linked.is_empty() {
+/// The preview of a root that syncs. A root with `linked` folders or `replaced`
+/// items is never up to date: what Box has for them does not sync.
+fn actions_preview(
+    actions: &[sync::reconciler::SyncAction],
+    linked: &[String],
+    replaced: &[String],
+) -> String {
+    if actions.is_empty() && linked.is_empty() && replaced.is_empty() {
         return "up to date".into();
     }
     let mut text = format!("{} action(s)", actions.len());
@@ -1321,6 +1332,13 @@ fn actions_preview(actions: &[sync::reconciler::SyncAction], linked: &[String]) 
     for link in linked {
         text.push_str(&format!(
             "\n    {:<12} {link} (symbolic link, nothing is downloaded behind it)",
+            "skipped"
+        ));
+    }
+    for path in replaced {
+        text.push_str(&format!(
+            "\n    {:<12} {path} (symbolic link or special file in the place of a synced item, \
+             nothing changes here or on Box)",
             "skipped"
         ));
     }
@@ -1445,17 +1463,22 @@ mod tests {
         use sync::reconciler::SyncAction;
         let linked = ["d".to_string()];
         let skipped = "    skipped      d (symbolic link, nothing is downloaded behind it)";
-        assert_eq!(actions_preview(&[], &[]), "up to date");
+        assert_eq!(actions_preview(&[], &[], &[]), "up to date");
         assert_eq!(
-            actions_preview(&[], &linked),
+            actions_preview(&[], &linked, &[]),
             format!("0 action(s)\n{skipped}")
         );
         let mkdir = [SyncAction::CreateLocalDir {
             relative_path: "n".into(),
         }];
         assert_eq!(
-            actions_preview(&mkdir, &linked),
+            actions_preview(&mkdir, &linked, &[]),
             format!("1 action(s)\n    mkdir        n\n{skipped}")
+        );
+        assert_eq!(
+            actions_preview(&[], &[], &["f".to_string()]),
+            "0 action(s)\n    skipped      f (symbolic link or special file in the place \
+             of a synced item, nothing changes here or on Box)"
         );
     }
 
@@ -1656,8 +1679,8 @@ mod tests {
         assert_eq!(result, (0, vec!["delete file g".into()], false));
     }
 
-    /// The sync does not follow symbolic links, so what is behind one gets
-    /// deleted on Box; neither does it take a folder for the tracked file.
+    /// The sync does not follow symbolic links, so what is behind one is not
+    /// back; neither does it take a folder for the tracked file.
     #[tokio::test]
     async fn plain_resume_needs_the_tracked_items() {
         let restore =

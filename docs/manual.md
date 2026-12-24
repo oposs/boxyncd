@@ -38,13 +38,17 @@ The alert goes to the log, to `boxyncd status` and to `00-BOXYNCD-ALERT.txt` in 
 
 A local path that cannot be read counts neither as deleted nor as changed.
 It and its copy on Box stay as they are, and a warning is logged.
-In a root that syncs both ways, a folder that was deleted or moved away on Box stays while something in it cannot be read or deleted, and new files and folders in it are not sent to Box until then.
+In a root that syncs both ways, a folder that was deleted or moved away on Box stays while something in it cannot be read or deleted or is replaced by a symbolic link, and new files and folders in it are not sent to Box until then.
 A folder whose content cannot be listed stops each full sync of its root with an error in the log until it can be listed again.
 When it is `local_path` itself, it counts as empty or missing.
 
-Symbolic links below `local_path` are not synced: a synced file or folder that is replaced by one counts as deleted.
+Symbolic links and special files, such as sockets, below `local_path` are not synced.
+In a root that syncs both ways, a synced file or folder that is replaced by one stays as it is on Box, with everything below it, and nothing is downloaded for it.
+Each full sync logs one warning for it.
+When the link or special file is removed, the item counts as deleted locally; when the item is back in its place, it syncs as before.
+In an upload-only root such an item counts as deleted.
 Nothing behind a linked folder is uploaded, written or deleted.
-Downloads into such a folder are left out; each full sync logs one warning per link.
+Downloads into a linked folder that is not synced yet are left out; each full sync logs one warning per link.
 `local_path` itself may be a symbolic link.
 
 A local folder that is missing at start does not stop the other roots.
@@ -57,7 +61,7 @@ When a file system is mounted over an existing empty folder after the start, its
 - `start`: Run the sync daemon in the foreground.
 - `status`: Print the tracked files, the sync roots, their state, errors and the last sync times. A root with a `filter_file` shows `filter: ACTIVE (key …, confirmed …)` or `filter: WAITING for confirmation in <path>`.
 - `sync-now`: Process the filter files, run one full sync of every root and exit.
-- `dry-run`: Check the config, the tokens, the connection to Box and the access to each Box folder, and list the actions a sync would take, without changing anything. Each `del-remote` line names the path of the item, and each `skipped` line a symbolic link in the place of a folder that exists on Box. For a root that waits for a confirmation of its filter file it prints that the root waits and the path of the report, and lists no actions.
+- `dry-run`: Check the config, the tokens, the connection to Box and the access to each Box folder, and list the actions a sync would take, without changing anything. Each `del-remote` line names the path of the item, and each `skipped` line a symbolic link in the place of a folder that exists on Box, or a symbolic link or special file in the place of a synced item. For a root that waits for a confirmation of its filter file it prints that the root waits and the path of the report, and lists no actions.
 - `resume [--from-box] [target]`: Resume a suspended root, selected by local path or index; without *target*, every suspended root. Without `--from-box` every tracked file must be back locally. With `--from-box` missing files are downloaded again; this is refused while a present file has local edits, and always for an upload-only root. A refusal for missing files lists the first ten missing paths and the total. A path that is or lies behind a symbolic link below `local_path`, or that changed between file and folder, counts as missing, and a tracked path that cannot be read is a reason for refusal. `--from-box` replaces a symbolic link in the place of a file by the file, is refused when that link is broken or leads to other content or when a folder has taken the place of a file, and downloads nothing behind a link in the place of a folder. The sync after the resume of an upload-only root moves Box items as described under **UPLOAD-ONLY ROOTS**.
 - `resume --accept-missing <target>`: Resume a suspended upload-only root and take the tracked files that are missing locally for deleted. It prints their number and the first ten paths, and the sync that follows deletes those inside the rules on Box. It is refused while the local folder is missing or empty, while the filter file waits for confirmation, when a tracked path cannot be read, and for a root that syncs both ways.
 - `service install`: Write a systemd user unit to `~/.config/systemd/user/boxyncd.service` (an SMF manifest on illumos), enable it and start it. The unit carries one `RequiresMountsFor=` line per `local_path`.

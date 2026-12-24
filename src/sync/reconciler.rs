@@ -245,7 +245,8 @@ pub fn overlap_conflicts(roots: &[(usize, bool, Vec<String>)]) -> Vec<(usize, us
     conflicts
 }
 
-/// Drop the actions that treat an unreadable local path as absent: everything
+/// Drop the actions that treat an unreadable local path as absent (or one with
+/// a link in the place of the synced item): everything
 /// that deletes or overwrites on either side, and the removal of a DB entry,
 /// at such a path, at anything below it and at the folders above it.
 ///
@@ -292,7 +293,7 @@ pub fn keep_unreadable(
                     tracing::warn!(
                         path = %relative_path,
                         "not sent to Box yet: its folder is gone from its place there, \
-                         and a local path in the folder cannot be read"
+                         and a local path in the folder is a link or cannot be read"
                     );
                 }
                 !waits

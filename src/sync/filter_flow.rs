@@ -463,6 +463,9 @@ impl SyncEngine {
                 (None, Vec::new())
             }
         };
+        // A sync leaves both kinds of paths alone.
+        let mut left_alone = local.replaced_items(root, &local_filter, &db);
+        left_alone.extend(local.unreadable);
         let mut data = filter_report::classify(
             &local.entries,
             remote.as_deref(),
@@ -470,7 +473,7 @@ impl SyncEngine {
             &local_filter,
             root.direction(),
             &skipped,
-            &local.unreadable,
+            &left_alone,
         );
         // The same check that keeps a sync pass from running.
         data.waits_for_content = root.is_upload_only()
