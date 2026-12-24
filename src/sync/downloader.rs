@@ -33,7 +33,8 @@ pub(super) fn set_file_mtime(path: &Path, rfc3339: &str) -> Result<()> {
 
 /// A file from Box that was just written.
 pub(super) struct Downloaded {
-    /// The Box file.
+    /// The Box file. Its checksum is the one of the content that was written,
+    /// or missing when Box gave none.
     pub remote: BoxFile,
     /// The local file as it was written.
     pub written: LocalEntry,
@@ -42,9 +43,6 @@ pub(super) struct Downloaded {
 }
 
 /// Download a file from Box and record the synced state in the DB.
-///
-/// The DB entry holds the downloaded content: an edit that follows at once is a
-/// change of it.
 pub async fn download_and_record(
     client: &BoxClient,
     pool: &SqlitePool,
@@ -55,6 +53,20 @@ pub async fn download_and_record(
     listed: Option<&LocalEntry>,
 ) -> Result<()> {
     let file = download(client, box_id, relative_path, probe, listed).await?;
+    record(pool, relative_path, root_index, probe, file).await
+}
+
+/// Record a downloaded file as synced and give it its time from Box.
+///
+/// The DB entry holds the downloaded content: an edit that follows at once is a
+/// change of it.
+pub(super) async fn record(
+    pool: &SqlitePool,
+    relative_path: &str,
+    root_index: i64,
+    probe: &RootProbe<'_>,
+    file: Downloaded,
+) -> Result<()> {
     let (local_mtime, known_at) = set_box_time(&file, relative_path, probe)
         .await?
         .unwrap_or_else(|| (file.written.modified_at.clone(), file.known_at.to_rfc3339()));
@@ -102,6 +114,38 @@ pub(super) async fn set_box_time(
     observed::set_time_if_unchanged(&dest, &file.written, time).await
 }
 
+/// Fetch the content of a Box file with the metadata of that version.
+///
+/// Box can get a new version between the two calls. The metadata comes first,
+/// so a version that arrives during the download is not in it, and the next
+/// look at Box finds that version as a change. When the content is newer than
+/// the metadata, Box is asked once more. When that does not help, the older
+/// metadata is returned with the checksum of the content: its etag then does
+/// not match, so Box refuses a delete of a version that never was here.
+async fn fetch(
+    client: &BoxClient,
+    box_id: &str,
+    relative_path: &str,
+) -> Result<(BoxFile, Vec<u8>)> {
+    let mut remote = client
+        .get_file(box_id)
+        .await
+        .with_context(|| format!("Failed to get metadata for {box_id}"))?;
+    let content = client
+        .download_file(box_id)
+        .await
+        .with_context(|| format!("Failed to download {relative_path}"))?;
+
+    let sha1 = Some(hash::sha1_of(&content));
+    if remote.sha1.is_some() && remote.sha1 != sha1 {
+        match client.get_file(box_id).await {
+            Ok(newer) if newer.sha1 == sha1 => remote = newer,
+            _ => remote.sha1 = sha1,
+        }
+    }
+    Ok((remote, content))
+}
+
 /// Download a file from Box without recording it.
 ///
 /// Fetches the whole content first, as that can take long, and only then asks
@@ -122,10 +166,7 @@ pub(super) async fn download(
     let folder = super::folder_of(relative_path);
     super::refuse_symlink(probe.base_path, folder, probe.charset).await?;
 
-    let content = client
-        .download_file(box_id)
-        .await
-        .with_context(|| format!("Failed to download {relative_path}"))?;
+    let (remote, content) = fetch(client, box_id, relative_path).await?;
 
     // No Box call may come between this and the rename below.
     probe.check().await?;
@@ -173,11 +214,6 @@ pub(super) async fn download(
         .ok()
         .map(|m| observed::ctime(&m));
     probe.written().await;
-
-    let remote = client
-        .get_file(box_id)
-        .await
-        .with_context(|| format!("Failed to get metadata for {box_id}"))?;
 
     let written = LocalEntry {
         relative_path: relative_path.to_string(),

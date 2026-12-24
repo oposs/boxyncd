@@ -1416,20 +1416,22 @@ impl SyncEngine {
                 if let Some(local) = listed()
                     && local_path.exists()
                 {
-                    // Find the remote entry for this path
-                    let remote = remote_by_path.get(relative_path.as_str());
+                    // The version in the copy, which can be newer than the
+                    // listed one: taken for a change on Box, it would replace
+                    // the local file.
+                    let remote = copy.remote;
                     let entry = SyncEntry {
                         id: 0,
                         sync_root_index: root_index,
-                        box_id: remote.map(|r| r.box_id.clone()),
-                        box_parent_id: remote.map(|r| r.parent_id.clone()),
+                        box_id: Some(remote.id),
+                        box_parent_id: remote.parent.map(|p| p.id),
                         entry_type: "file".into(),
                         relative_path: relative_path.clone(),
                         local_sha1: local.sha1.clone(),
-                        remote_sha1: remote.and_then(|r| r.sha1.clone()),
-                        remote_etag: remote.and_then(|r| r.etag.clone()),
-                        remote_version_id: None,
-                        remote_modified_at: remote.and_then(|r| r.modified_at.clone()),
+                        remote_sha1: remote.sha1,
+                        remote_etag: remote.etag,
+                        remote_version_id: remote.file_version.map(|v| v.id),
+                        remote_modified_at: remote.content_modified_at.or(remote.modified_at),
                         local_modified_at: Some(local.modified_at.clone()),
                         local_size: Some(local.size as i64),
                         sync_status: "conflict".into(),
@@ -6366,6 +6368,10 @@ mod guard_tests {
     async fn file_restored_at_another_place_has_its_own_row() {
         let (f, _trash) = trashed_on_box(false).await;
         f.place_as("ft", "t.txt", IN_ROOT);
+        {
+            let mut files = f.engine.client.test_files.lock().unwrap();
+            files.as_mut().unwrap().get_mut("ft").unwrap().sha1 = Some(FROM_BOX.into());
+        }
         let mut ev = box_trash_event("ft");
         ev.event_type = "ITEM_UNDELETE_VIA_TRASH".into();
         ev.name = Some("t.txt".into());
@@ -6933,6 +6939,8 @@ mod guard_tests {
     }
 
     const OUTSIDE: Option<&[&str]> = Some(&["0", "999"]);
+    /// SHA-1 of "from box".
+    const FROM_BOX: &str = "45383a7b50c308861c774c35ca490765d390e300";
     const IN_ROOT: Option<&[&str]> = Some(&["0", "123"]);
     const IN_D: Option<&[&str]> = Some(&["0", "123", "fd"]);
     const IN_MOVED_D: Option<&[&str]> = Some(&["0", "999", "fd"]);
@@ -7439,17 +7447,17 @@ mod guard_tests {
         {
             let mut files = f.engine.client.test_files.lock().unwrap();
             let file = files.as_mut().unwrap().get_mut("ft").unwrap();
-            file.sha1 = Some("new".into());
+            file.sha1 = Some(FROM_BOX.into());
             file.content_modified_at = Some(NEW.into());
         }
         *f.engine.client.test_content.lock().unwrap() =
             Some(Box::new(|_: &str| b"from box".to_vec()));
-        f.full_pass(&on_box("new", NEW)).await;
+        f.full_pass(&on_box(FROM_BOX, NEW)).await;
         assert!(f.writes().is_empty(), "the old time went to Box");
         assert_eq!(mtime(&f), NEW);
         let row = state::get_by_path(&f.engine.pool, 0, "d/t.txt").await;
         let row = row.unwrap().unwrap();
-        assert_eq!(row.remote_sha1.as_deref(), Some("new"));
+        assert_eq!(row.remote_sha1.as_deref(), Some(FROM_BOX));
         assert_eq!(row.local_size, Some(8));
     }
 
@@ -7602,10 +7610,10 @@ mod guard_tests {
             e.f.place("ft", IN_D);
             let mut files = e.f.engine.client.test_files.lock().unwrap();
             let file = files.as_mut().unwrap().get_mut("ft").unwrap();
-            // SHA-1 of "from box"
-            file.sha1 = Some("new".into());
+            file.sha1 = Some(FROM_BOX.into());
             file.content_modified_at = Some(NEW.into());
-            (e.listed.sha1, e.listed.content_modified_at) = (Some("new".into()), Some(NEW.into()));
+            (e.listed.sha1, e.listed.content_modified_at) =
+                (Some(FROM_BOX.into()), Some(NEW.into()));
         };
         let conflict_copies = |e: &EditFixture| {
             let mut names = names_in(e.file.parent().unwrap());
@@ -7614,10 +7622,29 @@ mod guard_tests {
         };
 
         // After the new version was written: a change of that version.
-        let mut e = EditFixture::new(true, OLD, OLD, "file ft").await;
+        let mut e = EditFixture::new(true, OLD, OLD, "never").await;
         from_box(&mut e);
         *e.f.engine.client.test_content.lock().unwrap() = Some(Box::new(|_| b"from box".to_vec()));
-        e.pass().await;
+        {
+            use super::downloader::{download, record};
+            let filter = default_filter();
+            let probe = super::RootProbe {
+                base_path: e.f.root.path(),
+                filter: &filter,
+                charset: e.f.engine.charset(),
+                expects_content: true.into(),
+                filter_folders: Default::default(),
+                leaving: Default::default(),
+            };
+            let local = e.f.engine.stat_local_entry(0, "d/t.txt").await.unwrap();
+            let client = &e.f.engine.client;
+            let file = download(client, "ft", "d/t.txt", &probe, local.as_ref()).await;
+            std::fs::write(&e.file, b"edited").unwrap();
+            e.edits.store(1, std::sync::atomic::Ordering::SeqCst);
+            record(&e.f.engine.pool, "d/t.txt", 0, &probe, file.unwrap())
+                .await
+                .unwrap();
+        }
         e.assert_edit_is_sent("written").await;
         assert_eq!(conflict_copies(&e), 0);
 
@@ -7680,10 +7707,10 @@ mod guard_tests {
         {
             let mut files = e.f.engine.client.test_files.lock().unwrap();
             let file = files.as_mut().unwrap().get_mut("ft").unwrap();
-            file.sha1 = Some("new".into());
+            file.sha1 = Some(FROM_BOX.into());
             file.content_modified_at = Some(NEW.into());
         }
-        (e.listed.sha1, e.listed.content_modified_at) = (Some("new".into()), Some(NEW.into()));
+        (e.listed.sha1, e.listed.content_modified_at) = (Some(FROM_BOX.into()), Some(NEW.into()));
         *e.f.engine.client.test_content.lock().unwrap() = Some(Box::new(|_| b"from box".to_vec()));
         e.pass().await;
         assert_eq!(std::fs::read(&e.file).unwrap(), b"from box");
@@ -8310,6 +8337,141 @@ mod guard_tests {
             assert!(sent.contains(&format!("upload {name} to fd")), "{sent:?}");
             assert!(c.dir.join(name).exists());
         }
+    }
+
+    /// Box gets a new version of a file while boxyncd downloads it: the row
+    /// must hold the content that was written, so that the next pass finds the
+    /// newer one.
+    #[tokio::test]
+    async fn version_that_arrives_during_a_download_is_found() {
+        use crate::util::hash::sha1_of;
+        // (tracked, by event, content fetched, Box has after the download)
+        for (tracked, event, fetched, later) in [
+            (true, false, "v2", "v3"),
+            (false, false, "v2", "v3"),
+            (true, true, "v2", "v3"),
+            (false, true, "v2", "v3"),
+            // The version is there before the content is fetched.
+            (true, false, "v3", "v3"),
+            // One more arrives after that.
+            (true, false, "v3", "v4"),
+        ] {
+            let case = format!("tracked {tracked}, event {event}, {fetched}, {later}");
+            let f = MovedFixture::new(false, "123").await;
+            f.delete_locally("keep.txt");
+            std::fs::write(f.root.path().join("d/other.txt"), b"o").unwrap();
+            if !tracked {
+                f.delete_locally("d/t.txt");
+                let row = state::get_by_path(&f.engine.pool, 0, "d/t.txt").await;
+                let id = row.unwrap().unwrap().id;
+                state::delete_entry(&f.engine.pool, id).await.unwrap();
+            }
+            f.place("fd", IN_ROOT);
+            f.place("ft", IN_D);
+            let client = f.engine.client.clone();
+            let has = move |client: &BoxClient, version: &str| {
+                let mut files = client.test_files.lock().unwrap();
+                let file = files.as_mut().unwrap().get_mut("ft").unwrap();
+                file.sha1 = Some(sha1_of(version.as_bytes()));
+                file.etag = Some(format!("etag {version}"));
+            };
+            let gives = |version: &'static str, after: &'static str| {
+                let hook_client = Arc::downgrade(&client);
+                *client.test_content.lock().unwrap() = Some(Box::new(move |_| {
+                    has(&hook_client.upgrade().unwrap(), after);
+                    version.as_bytes().to_vec()
+                }));
+            };
+            let pass = async || {
+                let mut t = box_item("file", "t.txt");
+                t.id = "ft".into();
+                t.sha1 = {
+                    let files = client.test_files.lock().unwrap();
+                    files.as_ref().unwrap()["ft"].sha1.clone()
+                };
+                let mut other = box_item("file", "other.txt");
+                other.sha1 = Some(sha1_of(b"o"));
+                f.full_pass(&[("123", vec![box_folder("fd", "d")]), ("fd", vec![other, t])])
+                    .await;
+            };
+            let row = async || {
+                let row = state::get_by_path(&f.engine.pool, 0, "d/t.txt").await;
+                row.unwrap().unwrap()
+            };
+            let file = f.root.path().join("d/t.txt");
+
+            has(&client, "v2");
+            gives(fetched, later);
+            if event {
+                f.box_change("ft", "t.txt").await;
+            } else {
+                pass().await;
+            }
+            assert_eq!(std::fs::read(&file).unwrap(), fetched.as_bytes(), "{case}");
+            let first = row().await;
+            let sha1 = Some(sha1_of(fetched.as_bytes()));
+            assert_eq!(first.local_sha1, sha1, "{case}");
+            assert_eq!(first.remote_sha1, sha1, "{case}");
+            // Never the etag of a newer version: a delete would take that one.
+            let etag = if later == "v4" { "v2" } else { fetched };
+            assert_eq!(first.remote_etag, Some(format!("etag {etag}")), "{case}");
+
+            gives(later, later);
+            if event {
+                f.box_change("ft", "t.txt").await;
+            } else {
+                pass().await;
+            }
+            assert_eq!(std::fs::read(&file).unwrap(), later.as_bytes(), "{case}");
+
+            // Settled: nothing is fetched again.
+            *client.test_content.lock().unwrap() = Some(Box::new(|_| b"again".to_vec()));
+            f.writes();
+            pass().await;
+            assert_eq!(std::fs::read(&file).unwrap(), later.as_bytes(), "{case}");
+            assert_eq!(f.writes(), Vec::<String>::new(), "{case}");
+            assert_eq!(names_in(&f.root.path().join("d")), ["other.txt", "t.txt"]);
+        }
+    }
+
+    /// The same for a conflict: the row of the original names the version that
+    /// is in the copy, not the one listed before. Box then has nothing new, and
+    /// the local version is not replaced.
+    #[tokio::test]
+    async fn version_that_arrives_before_a_conflict_copy_is_written() {
+        let c = ConflictFixture::new().await;
+        let stale = c.listing(None);
+        c.box_has(b"from box, newer");
+        c.f.full_pass(&stale).await;
+        // Another file in the listing than the one that was fetched.
+        let row = state::get_by_path(&c.f.engine.pool, 0, "d/t.txt").await;
+        let sha1 = crate::util::hash::sha1_of(b"from box, newer");
+        assert_eq!(row.unwrap().unwrap().remote_sha1, Some(sha1));
+        for _ in 0..2 {
+            c.pass(None).await;
+            assert_eq!(std::fs::read(c.dir.join("t.txt")).unwrap(), b"mine");
+        }
+    }
+
+    /// Without a checksum from Box the row has none either, or the file would
+    /// be downloaded in each pass.
+    #[tokio::test]
+    async fn download_without_a_box_checksum_settles() {
+        let c = ConflictFixture::new().await;
+        std::fs::write(c.dir.join("t.txt"), b"t").unwrap();
+        let row = state::get_by_path(&c.f.engine.pool, 0, "d/t.txt").await;
+        let mut row = row.unwrap().unwrap();
+        row.remote_sha1 = Some("old".into());
+        state::upsert(&c.f.engine.pool, &row).await.unwrap();
+        {
+            let mut files = c.f.engine.client.test_files.lock().unwrap();
+            files.as_mut().unwrap().get_mut("ft").unwrap().sha1 = None;
+        }
+        c.pass(None).await;
+        assert_eq!(std::fs::read(c.dir.join("t.txt")).unwrap(), b"from box");
+        *c.f.engine.client.test_content.lock().unwrap() = Some(Box::new(|_| b"again".to_vec()));
+        c.pass(None).await;
+        assert_eq!(std::fs::read(c.dir.join("t.txt")).unwrap(), b"from box");
     }
 
     /// Only folders below the root count: the root itself may be a link.
