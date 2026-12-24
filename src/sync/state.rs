@@ -86,20 +86,21 @@ pub async fn get_below(
     Ok(rows.iter().map(SyncEntry::from_row).collect())
 }
 
-/// The migration that drops the rows that older versions wrote for a conflict.
+/// The migration that drops or resets the rows that older versions wrote for a
+/// conflict.
 pub(crate) const CONFLICT_COPIES_MIGRATION: i64 = 20261224000000;
 
-/// The paths of conflict copies, whose rows that migration drops, as an SQL GLOB.
+/// The names of conflict copies, whose rows that migration drops, as an SQL GLOB.
 const CONFLICT_COPY_GLOB: &str = "* (Conflicted Copy [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] \
                                   [0-9][0-9]-[0-9][0-9]-[0-9][0-9])*";
 
-/// The IDs of the rows that [`CONFLICT_COPIES_MIGRATION`] will drop; none once
-/// it ran.
+/// The IDs of the rows that [`CONFLICT_COPIES_MIGRATION`] will drop or reset;
+/// none once it ran. A pass plans the same without these rows.
 pub async fn conflict_rows_to_migrate(pool: &SqlitePool) -> Result<Vec<i64>> {
     sqlx::query_scalar(
         "SELECT id FROM sync_entries
          WHERE entry_type = 'file' AND trashed_at IS NULL
-         AND (relative_path GLOB ?
+         AND (substr(relative_path, length(rtrim(relative_path, replace(relative_path, '/', ''))) + 1) GLOB ?
               OR (sync_status IN ('conflict', 'error') AND local_sha1 IS NOT remote_sha1))
          AND NOT EXISTS (SELECT 1 FROM _sqlx_migrations WHERE version = ?)",
     )

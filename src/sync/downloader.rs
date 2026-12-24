@@ -119,9 +119,11 @@ pub(super) async fn set_box_time(
 /// Box can get a new version between the two calls. The metadata comes first,
 /// so a version that arrives during the download is not in it, and the next
 /// look at Box finds that version as a change. When the content is newer than
-/// the metadata, Box is asked once more. When that does not help, the older
-/// metadata is returned with the checksum of the content: its etag then does
-/// not match, so Box refuses a delete of a version that never was here.
+/// the metadata, Box is asked once more. It fails when Box gives the same
+/// checksum again: the content is damaged. When yet another version is there,
+/// the older metadata is returned with the checksum of the content: its etag
+/// then does not match, so Box refuses a delete of a version that never was
+/// here.
 async fn fetch(
     client: &BoxClient,
     box_id: &str,
@@ -140,6 +142,13 @@ async fn fetch(
     if remote.sha1.is_some() && remote.sha1 != sha1 {
         match client.get_file(box_id).await {
             Ok(newer) if newer.sha1 == sha1 => remote = newer,
+            // No new version arrived. Recorded with the checksum of the
+            // content, the file would look changed on Box in each pass, and a
+            // conflict would write one more copy each time.
+            Ok(same) if same.sha1 == remote.sha1 => anyhow::bail!(
+                "the content of {relative_path} does not have the checksum that Box \
+                 gives for it, nothing written"
+            ),
             _ => remote.sha1 = sha1,
         }
     }

@@ -2596,6 +2596,16 @@ impl SyncEngine {
         let entries = state::get_all_for_root(&self.pool, root_index).await?;
         let mut failed: Vec<String> = Vec::new();
         for entry in tracked_below(entries, rel) {
+            // The row of the folder stays with it, as in a full pass: new files
+            // in the folder wait until the link is gone.
+            if let Ok(Some(item)) = self.replaced_item(root_index, &entry.relative_path).await {
+                tracing::warn!(
+                    path = %entry.relative_path,
+                    "kept: {item} is a symbolic link or special file"
+                );
+                failed.push(entry.relative_path.clone());
+                continue;
+            }
             let result = if entry.entry_type == "folder" {
                 let retry = failed_below(&failed, &entry.relative_path);
                 self.remove_local_folder(
@@ -5734,6 +5744,14 @@ mod guard_tests {
             }
         }
 
+        /// These placed files have the content "from box".
+        fn place_from_box(&self, ids: &[&str]) {
+            let mut files = self.engine.client.test_files.lock().unwrap();
+            for id in ids {
+                files.as_mut().unwrap().get_mut(*id).unwrap().sha1 = Some(FROM_BOX.into());
+            }
+        }
+
         fn delete_locally(&self, path: &str) {
             let path = self.root.path().join(path);
             if path.is_dir() {
@@ -5824,7 +5842,7 @@ mod guard_tests {
         f.place_as("b", "b.txt", Some(&["0", "123", "fn"]));
         for file in ["ft", "a", "b"] {
             let mut files = f.engine.client.test_files.lock().unwrap();
-            files.as_mut().unwrap().get_mut(file).unwrap().sha1 = Some("new".into());
+            files.as_mut().unwrap().get_mut(file).unwrap().sha1 = Some(FROM_BOX.into());
         }
         let aside = tempfile::tempdir().unwrap();
         let share = Share {
@@ -5847,7 +5865,7 @@ mod guard_tests {
     fn changed_box_folders() -> Vec<(&'static str, Vec<crate::box_api::types::BoxItem>)> {
         let item = |kind: &str, id: &str, name: &str| {
             serde_json::from_value(serde_json::json!({
-                "type": kind, "id": id, "name": name, "size": 8, "sha1": "new"
+                "type": kind, "id": id, "name": name, "size": 8, "sha1": FROM_BOX
             }))
             .unwrap()
         };
@@ -6498,6 +6516,7 @@ mod guard_tests {
     async fn event_of_a_file_restored_on_box_downloads_it() {
         let (f, trash) = trashed_on_box(false).await;
         f.place("ft", Some(&["0", "123", "fd"]));
+        f.place_from_box(&["ft"]);
         f.box_change("ft", "t.txt").await;
         assert_eq!(f.writes(), Vec::<String>::new());
         let file = f.root.path().join("d/t.txt");
@@ -6518,10 +6537,7 @@ mod guard_tests {
     async fn file_restored_at_another_place_has_its_own_row() {
         let (f, _trash) = trashed_on_box(false).await;
         f.place_as("ft", "t.txt", IN_ROOT);
-        {
-            let mut files = f.engine.client.test_files.lock().unwrap();
-            files.as_mut().unwrap().get_mut("ft").unwrap().sha1 = Some(FROM_BOX.into());
-        }
+        f.place_from_box(&["ft"]);
         let mut ev = box_trash_event("ft");
         ev.event_type = "ITEM_UNDELETE_VIA_TRASH".into();
         ev.name = Some("t.txt".into());
@@ -6576,11 +6592,12 @@ mod guard_tests {
         assert_eq!(f.tracked().await, ["other.txt"]);
         f.place("fd", IN_ROOT);
         f.place("ft", Some(&["0", "123", "fd"]));
+        f.place_from_box(&["ft"]);
         f.box_change("ft", "t.txt").await;
         assert_eq!(f.writes(), Vec::<String>::new());
 
         let mut t = box_item("file", "t.txt");
-        (t.id, t.sha1) = ("ft".into(), Some("x".into()));
+        (t.id, t.sha1) = ("ft".into(), Some(FROM_BOX.into()));
         let mut other = box_item("file", "other.txt");
         other.id = "new-other.txt".into();
         other.sha1 = Some("sent".into());
@@ -6727,7 +6744,7 @@ mod guard_tests {
         assert!(p.join("share/boxyncd-filter.txt").is_file());
         let item = |kind: &str, id: &str, name: &str| {
             serde_json::from_value(serde_json::json!({
-                "type": kind, "id": id, "name": name, "size": 8, "sha1": "new"
+                "type": kind, "id": id, "name": name, "size": 8, "sha1": FROM_BOX
             }))
             .unwrap()
         };
@@ -6739,16 +6756,17 @@ mod guard_tests {
             ]
             .into(),
         );
-        let info = serde_json::json!({"id": "x", "name": "x.txt", "size": 8, "sha1": "new"});
+        let info = serde_json::json!({"id": "x", "name": "x.txt", "size": 8, "sha1": FROM_BOX});
         *engine.client.test_files.lock().unwrap() =
             Some([("x".into(), serde_json::from_value(info).unwrap())].into());
-        *engine.client.test_content.lock().unwrap() = Some(Box::new(|_| b"x".to_vec()));
+        *engine.client.test_content.lock().unwrap() = Some(Box::new(|_| b"from box".to_vec()));
         engine.sync_root(0).await.unwrap();
         assert!(p.join("share/x.txt").is_file());
     }
 
     /// A two-way root with its filter file in "share", which is on Box ("fs")
-    /// and tracked. Every download gives "x".
+    /// and tracked. Every download gives
+    /// "from box".
     struct FilterInShare {
         root: tempfile::TempDir,
         _tokens: tempfile::TempDir,
@@ -6779,7 +6797,7 @@ mod guard_tests {
         fn box_share_holds(&self, names: &[&str]) {
             let item = |name: &&str| {
                 let mut item = box_item("file", name);
-                (item.id, item.sha1) = (name.to_string(), Some("new".into()));
+                (item.id, item.sha1) = (name.to_string(), Some(FROM_BOX.into()));
                 item
             };
             let client = &self.engine.client;
@@ -6793,7 +6811,7 @@ mod guard_tests {
             );
             let info = |name: &&str| {
                 let info = serde_json::json!({
-                    "id": name, "name": name, "size": 1, "sha1": "new", "parent": {"id": "fs"}
+                    "id": name, "name": name, "size": 8, "sha1": FROM_BOX, "parent": {"id": "fs"}
                 });
                 (name.to_string(), serde_json::from_value(info).unwrap())
             };
@@ -6804,8 +6822,10 @@ mod guard_tests {
         }
 
         fn downloads_work(&self, work: bool) {
-            *self.engine.client.test_content.lock().unwrap() = work
-                .then(|| -> crate::box_api::client::TestContent { Box::new(|_| b"x".to_vec()) });
+            *self.engine.client.test_content.lock().unwrap() =
+                work.then(|| -> crate::box_api::client::TestContent {
+                    Box::new(|_| b"from box".to_vec())
+                });
         }
 
         /// Track "share/x.txt", which is on the disk.
@@ -6814,7 +6834,7 @@ mod guard_tests {
             std::fs::write(&file, b"x").unwrap();
             let mut x = entry("share/x.txt");
             x.box_id = Some("x.txt".into());
-            x.remote_sha1 = Some("new".into());
+            x.remote_sha1 = Some(FROM_BOX.into());
             x.local_sha1 = Some(crate::util::hash::compute_sha1(&file).await.unwrap());
             state::upsert(&self.engine.pool, &x).await.unwrap();
         }
@@ -7000,7 +7020,7 @@ mod guard_tests {
             let in_hook = share.clone();
             *f.engine.client.test_content.lock().unwrap() = Some(Box::new(move |_| {
                 in_hook.unmount();
-                b"x".to_vec()
+                b"from box".to_vec()
             }));
             let out = f.y_appears_on_box(by_event).await;
             assert!(out.is_err(), "by event: {by_event}");
@@ -7077,6 +7097,7 @@ mod guard_tests {
             f.place("ft", Some(&["0", "123", "fd"]));
             f.place_as("a", "a.txt", IN_ROOT);
             f.place_as("b", "b.txt", Some(&["0", "123", "fn"]));
+            f.place_from_box(&["ft", "a", "b"]);
             *f.engine.client.test_content.lock().unwrap() =
                 Some(Box::new(|_| b"from box".to_vec()));
             f.box_lists(changed_box_folders());
@@ -7979,6 +8000,7 @@ mod guard_tests {
             let outside = tempfile::tempdir().unwrap();
             let target = replace_by_link(&f, path, outside.path());
             f.place("ft", IN_D);
+            f.place_from_box(&["ft"]);
             *f.engine.client.test_content.lock().unwrap() =
                 Some(Box::new(|_| b"from box".to_vec()));
             state::suspend(&f.engine.pool, 0, "empty").await.unwrap();
@@ -7987,7 +8009,7 @@ mod guard_tests {
             assert!(matches!(report, super::ResumeReport::Resumed), "{report:?}");
 
             let mut t = box_item("file", "t.txt");
-            (t.id, t.sha1) = ("ft".into(), Some("x".into()));
+            (t.id, t.sha1) = ("ft".into(), Some(FROM_BOX.into()));
             for pass in 1..=2 {
                 f.full_pass(&[
                     ("123", vec![box_folder("fd", "d")]),
@@ -8157,10 +8179,11 @@ mod guard_tests {
         f.full_pass(&[("123", vec![])]).await;
         assert_eq!(names_in(&target), ["empty", "x.txt"]);
         assert_eq!(names_in(&f.root.path().join("d")), ["sub"]);
-        // The rows at the link stay until the user removes it.
+        // The rows at the link, and the one of the folder that holds it, stay
+        // until the user removes it.
         let mut rows = f.tracked().await;
         rows.retain(|p| p.starts_with('d'));
-        assert_eq!(rows, ["d/sub", "d/sub/empty", "d/sub/x.txt"]);
+        assert_eq!(rows, ["d", "d/sub", "d/sub/empty", "d/sub/x.txt"]);
         assert!(
             !f.writes()
                 .iter()
@@ -8237,6 +8260,7 @@ mod guard_tests {
         f.delete_locally("d/t.txt");
         std::fs::create_dir(f.root.path().join("d/t.txt")).unwrap();
         f.place("ft", IN_D);
+        f.place_from_box(&["ft"]);
         *f.engine.client.test_content.lock().unwrap() = Some(Box::new(|_| b"from box".to_vec()));
         let action = super::SyncAction::Download {
             relative_path: "d/t.txt".into(),
@@ -8640,6 +8664,46 @@ mod guard_tests {
         }
     }
 
+    /// The user saves the Box version under the original name and deletes the
+    /// copy: both sides are equal, and the conflict is over.
+    #[tokio::test]
+    async fn conflict_resolved_with_the_box_version_is_synced() {
+        for event in [false, true] {
+            let c = ConflictFixture::new().await;
+            c.pass(None).await;
+            let copy = c.copy();
+            assert_eq!(c.row().await.sync_status, "conflict");
+            std::fs::rename(c.dir.join(copy), c.dir.join("t.txt")).unwrap();
+            if event {
+                c.f.local_change("d/t.txt").await;
+            } else {
+                assert_eq!(c.pass(None).await, Vec::<String>::new());
+            }
+            assert_eq!(c.row().await.sync_status, "synced", "event {event}");
+            assert_eq!(c.planned().await, []);
+            assert_eq!(c.contents(), ["from box"]);
+        }
+    }
+
+    /// Box twice names a checksum that is not the one of the content: a copy
+    /// now would be followed by one more in each pass.
+    #[tokio::test]
+    async fn content_that_never_matches_the_box_checksum_is_not_written() {
+        let c = ConflictFixture::new().await;
+        {
+            let mut files = c.f.engine.client.test_files.lock().unwrap();
+            files.as_mut().unwrap().get_mut("ft").unwrap().sha1 = Some("other".into());
+        }
+        let before = c.row().await.local_sha1;
+        for _ in 0..2 {
+            assert_eq!(c.pass(None).await, Vec::<String>::new());
+            assert_eq!(c.contents(), ["mine"]);
+        }
+        let row = c.row().await;
+        assert_eq!(row.local_sha1, before);
+        assert!(row.last_error.unwrap().contains("checksum"));
+    }
+
     /// Versions up to 0.11 recorded the local version of a conflict as synced.
     /// A newer Box version must not replace it after the upgrade.
     #[tokio::test]
@@ -8664,6 +8728,8 @@ mod guard_tests {
             };
             assert_eq!(c.planned().await, [conflict]);
             crate::db::run_migrations(pool).await.unwrap();
+            // An unmounted root is suspended because of its rows.
+            assert_eq!(c.f.tracked().await, ["d", "d/t.txt"], "{status}");
             assert_eq!(c.pass(None).await, Vec::<String>::new());
             assert_eq!(c.contents(), ["mine", "third"]);
             assert!(
@@ -8694,6 +8760,9 @@ mod guard_tests {
             row.local_sha1 = Some(crate::util::hash::sha1_of(b"from box"));
             state::upsert(pool, &row).await.unwrap();
             state::upsert(pool, &entry("d/z.txt")).await.unwrap();
+            // A folder can have such a name too.
+            let in_folder = format!("{copy}/z.txt");
+            state::upsert(pool, &entry(&in_folder)).await.unwrap();
 
             // The database as the older version left it.
             sqlx::query("DELETE FROM _sqlx_migrations WHERE version = ?")
@@ -8711,6 +8780,7 @@ mod guard_tests {
 
             assert!(!c.f.tracked().await.contains(&copy));
             assert!(c.f.tracked().await.contains(&"d/z.txt".to_string()));
+            assert!(c.f.tracked().await.contains(&in_folder));
             assert_eq!(deletes(&c.planned().await), Vec::<String>::new());
             let name = copy.strip_prefix("d/").unwrap();
             let sent = c.pass(None).await;
@@ -8943,6 +9013,7 @@ mod guard_tests {
                 }
                 let before = f.tracked().await;
                 f.place("fn", IN_D);
+                f.place_from_box(&["fn"]);
                 for pass in 1..=2 {
                     f.box_lists(lists.clone());
                     let plan = f.engine.dry_run().await.remove(0).1.unwrap();
@@ -9117,11 +9188,12 @@ mod guard_tests {
         f.engine.config.sync[0].local_path = link;
         f.place("ft", IN_D);
         f.place("new", IN_D);
+        f.place_from_box(&["ft", "new"]);
         *f.engine.client.test_content.lock().unwrap() = Some(Box::new(|_| b"from box".to_vec()));
         let mut new = box_item("file", "new.txt");
-        (new.id, new.sha1) = ("new".into(), Some("x".into()));
+        (new.id, new.sha1) = ("new".into(), Some(FROM_BOX.into()));
         let mut t = box_item("file", "t.txt");
-        (t.id, t.sha1) = ("ft".into(), Some("x".into()));
+        (t.id, t.sha1) = ("ft".into(), Some(FROM_BOX.into()));
         let mut n = box_folder("fn", "n");
         n.etag = Some("1".into());
         f.full_pass(&[

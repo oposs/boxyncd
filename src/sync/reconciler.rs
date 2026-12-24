@@ -698,6 +698,15 @@ fn reconcile_three_way(
     let remote_changed = remote.sha1.as_deref() != db.remote_sha1.as_deref();
 
     match (local_changed, remote_changed) {
+        // The user took the Box version of a conflict: the conflict is over.
+        (false, false)
+            if db.sync_status == "conflict" && !local.is_dir && local.sha1 == remote.sha1 =>
+        {
+            Some(SyncAction::RecordSynced {
+                relative_path: path.to_string(),
+            })
+        }
+
         // Neither changed — in sync.
         (false, false) => None,
 
