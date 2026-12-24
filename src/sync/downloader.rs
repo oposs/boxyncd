@@ -33,6 +33,7 @@ pub(super) fn set_file_mtime(path: &Path, rfc3339: &str) -> Result<()> {
 ///
 /// Fetches the whole content first, as that can take long, and only then asks
 /// `probe` and writes: to a `.boxyncd.tmp` file, then a rename for atomicity.
+/// Fails when a folder above the file is a symbolic link.
 /// Fails when the local file is no longer the one that was `listed`, or was not
 /// listed and is there now. The next full pass then sees both changes.
 ///
@@ -49,6 +50,10 @@ pub async fn download_and_record(
 ) -> Result<()> {
     let dest = sync_path::local_path(probe.base_path, relative_path, probe.charset);
 
+    // Checked here too, so that a file that cannot be written is not fetched.
+    let folder = super::folder_of(relative_path);
+    super::refuse_symlink(probe.base_path, folder, probe.charset).await?;
+
     let content = client
         .download_file(box_id)
         .await
@@ -56,6 +61,7 @@ pub async fn download_and_record(
 
     // No Box call may come between this and the rename below.
     probe.check().await?;
+    super::refuse_symlink(probe.base_path, folder, probe.charset).await?;
 
     // Ensure parent directory exists
     if let Some(parent) = dest.parent() {

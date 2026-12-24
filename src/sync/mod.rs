@@ -1159,6 +1159,7 @@ impl SyncEngine {
             SyncAction::DeleteLocal { relative_path } => {
                 let full_path = sync_path::local_path(base_path, relative_path, self.charset());
 
+                refuse_symlink(base_path, folder_of(relative_path), self.charset()).await?;
                 let on_disk_dir = tokio::fs::symlink_metadata(&full_path)
                     .await
                     .is_ok_and(|m| m.is_dir());
@@ -1279,6 +1280,8 @@ impl SyncEngine {
             SyncAction::CreateLocalDir { relative_path } => {
                 let full_path = sync_path::local_path(base_path, relative_path, self.charset());
                 probe.check().await?;
+                // A link in the place of the folder itself would pass for it.
+                refuse_symlink(base_path, relative_path, self.charset()).await?;
                 tracing::info!(path = %relative_path, "creating local directory");
                 tokio::fs::create_dir_all(&full_path)
                     .await
@@ -1674,6 +1677,14 @@ impl SyncEngine {
         let verdict = filter.verdict(relative_path, is_dir);
         if verdict != Verdict::Sync {
             tracing::debug!(path = %relative_path, ?verdict, "filtered, skipping targeted sync");
+            return Ok(false);
+        }
+        // The walk of a full pass does not follow links. A row recorded for a
+        // path behind one would look deleted locally to the next pass.
+        if let Some(link) =
+            symlink_on_path(&root.local_path, folder_of(relative_path), self.charset()).await?
+        {
+            tracing::info!(path = %relative_path, "not synced: the folder {link} is a symbolic link");
             return Ok(false);
         }
         // A folder boxyncd made for its filter file syncs like a
@@ -2526,6 +2537,11 @@ impl SyncEngine {
         entry: Option<&SyncEntry>,
         retry: bool,
     ) -> Result<()> {
+        if let Some(link) = symlink_on_path(probe.base_path, folder_of(rel), self.charset()).await?
+        {
+            tracing::warn!(path = %rel, "folder kept: the folder {link} is a symbolic link");
+            return Ok(());
+        }
         let full_path = sync_path::local_path(probe.base_path, rel, self.charset());
         match tokio::fs::symlink_metadata(&full_path).await {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -2575,6 +2591,11 @@ impl SyncEngine {
         trash_base: Option<&Path>,
     ) -> Result<()> {
         let rel = &entry.relative_path;
+        if let Some(link) = symlink_on_path(probe.base_path, folder_of(rel), self.charset()).await?
+        {
+            tracing::warn!(path = %rel, "file kept: the folder {link} is a symbolic link");
+            return Ok(());
+        }
         let full_path = sync_path::local_path(probe.base_path, rel, self.charset());
         let meta = match tokio::fs::symlink_metadata(&full_path).await {
             Ok(m) => m,
@@ -2869,15 +2890,16 @@ impl SyncEngine {
             format!(
                 "\x20 A) Restore the folder so it contains ALL its files, then:\n\
                  \x20        {cli} resume\n\
-                 \x20    (refused unless every file boxyncd tracks is present.)\n\n\
+                 \x20    (refused unless every file boxyncd tracks is present;\n\
+                 \x20     a symbolic link in its place does not count.)\n\n\
                  \x20 B) If the local copy is gone or incomplete and you want Box\n\
                  \x20    to restore what's missing:\n\
                  \x20        {cli} resume --from-box\n\
                  \x20    (re-downloads missing files from Box, keeps any extra\n\
-                 \x20     local files; refused if a present file has local edits.)\n\n\
-                 Option B deletes nothing on Box. Option A does so in one case:\n\
-                 when a file or folder was replaced by a symbolic link, the sync\n\
-                 after it deletes that item on Box. Put the real files back first.\n"
+                 \x20     local files; refused if a present file has local edits.\n\
+                 \x20     Remove a symbolic link in the place of a folder first:\n\
+                 \x20     nothing is downloaded behind it.)\n\n\
+                 Neither option deletes anything on Box.\n"
             )
         };
         let body = format!(
@@ -2961,15 +2983,9 @@ impl SyncEngine {
         let root = &self.config.sync[root_index as usize];
         let base_path = &root.local_path;
         let entries = state::get_all_for_root(&self.pool, root_index).await?;
-        let missing = if root.is_upload_only() {
-            paths_without_local_item(base_path, &entries, self.charset())
-                .await
-                .map_err(|(path, e)| {
-                    anyhow::anyhow!("cannot tell whether {path} is missing: {e}")
-                })?
-        } else {
-            missing_tracked_paths(base_path, &entries, self.charset()).await
-        };
+        let missing = paths_without_local_item(base_path, &entries, self.charset())
+            .await
+            .map_err(|(path, e)| anyhow::anyhow!("cannot tell whether {path} is missing: {e}"))?;
         if !missing.is_empty() {
             return Ok(ResumeOutcome::RefusedMissing(missing));
         }
@@ -3311,6 +3327,51 @@ async fn is_real_folder(base_path: &Path, rel: &str, charset: sync_path::LegacyC
     true
 }
 
+/// The folder that holds `rel`, "" for the root.
+fn folder_of(rel: &str) -> &str {
+    rel.rsplit_once('/').map_or("", |(folder, _)| folder)
+}
+
+/// The first symbolic link among `folder` and the folders above it, up to
+/// `base_path`, which may be a link itself. What is behind one is not part of
+/// the root: the walk does not see it. Fails when that cannot be told.
+async fn symlink_on_path(
+    base_path: &Path,
+    folder: &str,
+    charset: sync_path::LegacyCharset,
+) -> Result<Option<String>> {
+    if folder.is_empty() {
+        return Ok(None);
+    }
+    let above = folder.match_indices('/').map(|(end, _)| &folder[..end]);
+    for path in above.chain([folder]) {
+        let full = sync_path::local_path(base_path, path, charset);
+        match tokio::fs::symlink_metadata(&full).await {
+            Ok(meta) if meta.is_symlink() => return Ok(Some(path.to_string())),
+            Ok(_) => {}
+            Err(e) if means_absent(&e) => return Ok(None),
+            Err(e) => {
+                return Err(e).with_context(|| format!("Cannot stat {}", full.display()));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// To be called directly before a local write in `folder`: an error when it is
+/// or lies behind a symbolic link. The file would land outside the root, and
+/// its row would make the next pass delete it on Box.
+async fn refuse_symlink(
+    base_path: &Path,
+    folder: &str,
+    charset: sync_path::LegacyCharset,
+) -> Result<()> {
+    if let Some(link) = symlink_on_path(base_path, folder, charset).await? {
+        anyhow::bail!("nothing changed locally: the folder {link} is a symbolic link");
+    }
+    Ok(())
+}
+
 /// Shallow check: does one of the filter's probe folders under `base_path`
 /// hold at least one folder or regular file the filter allows? Links and
 /// special files do not count, as the local walk skips them. A pass-through
@@ -3409,25 +3470,7 @@ pub(crate) async fn control_only_folder(
     has_control
 }
 
-/// Tracked relative paths that are absent on local disk (files and folders).
-async fn missing_tracked_paths(
-    base_path: &Path,
-    entries: &[SyncEntry],
-    charset: sync_path::LegacyCharset,
-) -> Vec<String> {
-    let mut missing = Vec::new();
-    for e in entries {
-        let p = sync_path::local_path(base_path, &e.relative_path, charset);
-        if tokio::fs::symlink_metadata(&p).await.is_err() {
-            missing.push(e.relative_path.clone());
-        }
-    }
-    missing.sort();
-    missing
-}
-
-/// Tracked paths of an upload-only root whose item the local walk would not
-/// find, so that the next full pass deletes them on Box. The walk does not
+/// Tracked paths whose item the local walk would not find, so that the next full pass deletes them on Box. The walk does not
 /// follow symbolic links: when folder "d" was replaced by a link, "d/a.txt"
 /// can still be opened, but counts as missing here. So does a path that holds
 /// a folder instead of the tracked file, or the other way round.
@@ -3996,7 +4039,7 @@ mod guard_tests {
         assert!(matches!(guard, RootGuard::Ok));
     }
 
-    use super::missing_tracked_paths;
+    use super::paths_without_local_item;
     use super::state::SyncEntry;
 
     pub(crate) fn entry(path: &str) -> SyncEntry {
@@ -4030,12 +4073,13 @@ mod guard_tests {
             .await
             .unwrap();
         let entries = vec![entry("a.txt"), entry("b.txt")];
-        let missing = missing_tracked_paths(
+        let missing = paths_without_local_item(
             dir.path(),
             &entries,
             crate::util::path::LegacyCharset::Latin1,
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(missing, vec!["b.txt".to_string()]);
     }
 
@@ -4047,12 +4091,13 @@ mod guard_tests {
             .unwrap();
         let entries = vec![entry("a.txt")];
         assert!(
-            missing_tracked_paths(
+            paths_without_local_item(
                 dir.path(),
                 &entries,
                 crate::util::path::LegacyCharset::Latin1
             )
             .await
+            .unwrap()
             .is_empty()
         );
     }
@@ -7631,29 +7676,272 @@ mod guard_tests {
         assert_eq!(f.writes(), ["upload neu für.txt to fd"]);
     }
 
-    /// The gap the guide names: a plain resume of a two-way root takes a link
-    /// in the place of a tracked item for the item, the walk does not.
-    #[tokio::test]
-    async fn two_way_resume_accepts_a_folder_replaced_by_a_link() {
-        let f = MovedFixture::new(false, "123").await;
-        let aside = tempfile::tempdir().unwrap();
-        let (d, target) = (f.root.path().join("d"), aside.path().join("d"));
-        std::fs::rename(&d, &target).unwrap();
-        std::os::unix::fs::symlink(&target, &d).unwrap();
-        state::suspend(&f.engine.pool, 0, "empty").await.unwrap();
-        let out = f.engine.resume_root(0).await.unwrap();
-        assert!(matches!(out, super::ResumeOutcome::Resumed));
+    /// Move "path" of the fixture to a folder outside the root and put a
+    /// symbolic link to it in its place.
+    fn replace_by_link(f: &MovedFixture, path: &str, outside: &Path) -> std::path::PathBuf {
+        let (item, target) = (f.root.path().join(path), outside.join("target"));
+        std::fs::rename(&item, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &item).unwrap();
+        target
+    }
 
+    /// The walk does not follow links, so the sync after the resume would
+    /// delete the item on Box.
+    #[tokio::test]
+    async fn two_way_resume_refuses_an_item_replaced_by_a_link() {
+        for (path, missing) in [
+            ("d", ["d", "d/t.txt"].as_slice()),
+            ("d/t.txt", &["d/t.txt"]),
+        ] {
+            let f = MovedFixture::new(false, "123").await;
+            let outside = tempfile::tempdir().unwrap();
+            replace_by_link(&f, path, outside.path());
+            state::suspend(&f.engine.pool, 0, "empty").await.unwrap();
+            match f.engine.resume_root(0).await.unwrap() {
+                super::ResumeOutcome::RefusedMissing(paths) => assert_eq!(paths, missing),
+                other => panic!("{path}: {other:?}"),
+            }
+            assert!(state::is_suspended(&f.engine.pool, 0).await.unwrap());
+            assert_eq!(f.writes(), Vec::<String>::new());
+        }
+    }
+
+    /// `resume --from-box` puts a file from Box in the place of a link, and
+    /// writes nothing through a link in the place of a folder. What the links
+    /// lead to stays, and so does Box.
+    #[tokio::test]
+    async fn resume_from_box_leaves_link_targets_alone() {
+        for path in ["d", "d/t.txt"] {
+            let f = MovedFixture::new(false, "123").await;
+            f.delete_locally("keep.txt");
+            std::fs::write(f.root.path().join("other.txt"), b"o").unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let target = replace_by_link(&f, path, outside.path());
+            f.place("ft", IN_D);
+            *f.engine.client.test_content.lock().unwrap() =
+                Some(Box::new(|_| b"from box".to_vec()));
+            state::suspend(&f.engine.pool, 0, "empty").await.unwrap();
+            f.box_lists(vec![("123", vec![])]);
+            let report = f.engine.resume_root_from_box(0).await.unwrap();
+            assert!(matches!(report, super::ResumeReport::Resumed), "{report:?}");
+
+            let mut t = box_item("file", "t.txt");
+            (t.id, t.sha1) = ("ft".into(), Some("x".into()));
+            for pass in 1..=2 {
+                f.full_pass(&[
+                    ("123", vec![box_folder("fd", "d")]),
+                    ("fd", vec![t.clone()]),
+                ])
+                .await;
+                let deletes = f.writes().iter().any(|w| w.starts_with("delete"));
+                assert!(!deletes, "{path}, pass {pass}");
+                let file = if path == "d" {
+                    assert_eq!(names_in(&target), ["t.txt"], "pass {pass}");
+                    target.join("t.txt")
+                } else {
+                    target.clone()
+                };
+                assert_eq!(std::fs::read(file).unwrap(), b"t", "{path}, pass {pass}");
+            }
+            let item = f.root.path().join(path);
+            if path == "d" {
+                assert!(item.is_symlink());
+                // Without the link the folder comes from Box.
+                std::fs::remove_file(&item).unwrap();
+                f.full_pass(&[
+                    ("123", vec![box_folder("fd", "d")]),
+                    ("fd", vec![t.clone()]),
+                ])
+                .await;
+            }
+            let file = f.root.path().join("d/t.txt");
+            assert!(!file.is_symlink());
+            assert_eq!(std::fs::read(file).unwrap(), b"from box", "{path}");
+        }
+    }
+
+    /// The full pass does not see what is behind a link, so an event for it
+    /// must record nothing: the next pass would take the row for a file
+    /// deleted locally, and delete it on Box.
+    #[tokio::test]
+    async fn events_behind_a_linked_folder_change_nothing() {
+        for upload_only in [false, true] {
+            let f = MovedFixture::new(upload_only, "123").await;
+            let outside = tempfile::tempdir().unwrap();
+            let target = replace_by_link(&f, "d", outside.path());
+            std::fs::write(target.join("t.txt"), b"edited").unwrap();
+            std::fs::write(target.join("mine.txt"), b"m").unwrap();
+            *f.engine.client.test_content.lock().unwrap() =
+                Some(Box::new(|_| b"from box".to_vec()));
+            for id in ["fd", "ft", "new"] {
+                let above = if id == "fd" {
+                    Some(&["0", "123"][..])
+                } else {
+                    IN_D
+                };
+                f.place(id, above);
+            }
+            let (mut new, mut t) = (box_item("file", "new.txt"), box_item("file", "t.txt"));
+            (new.id, t.id) = ("new".into(), "ft".into());
+            f.box_lists(vec![
+                ("123", vec![box_folder("fd", "d")]),
+                ("fd", vec![new, t]),
+            ]);
+            let before = f.rows().await;
+            f.local_change("d/t.txt").await;
+            f.local_change("d/mine.txt").await;
+            f.box_change("ft", "t.txt").await;
+            f.box_change("new", "new.txt").await;
+            f.engine
+                .sync_remote_change(0, &trash_event("ft"))
+                .await
+                .unwrap();
+            assert_eq!(
+                f.writes(),
+                Vec::<String>::new(),
+                "upload only {upload_only}"
+            );
+            assert_eq!(f.rows().await, before, "upload only {upload_only}");
+            assert_eq!(names_in(&target), ["mine.txt", "t.txt"]);
+            assert_eq!(std::fs::read(target.join("t.txt")).unwrap(), b"edited");
+        }
+    }
+
+    fn trash_event(id: &str) -> super::RemoteEvent {
+        super::RemoteEvent {
+            event_type: "ITEM_TRASH".into(),
+            box_id: Some(id.into()),
+            name: None,
+            parent_id: None,
+        }
+    }
+
+    /// The folder was replaced by a link after the action was decided.
+    #[tokio::test]
+    async fn no_local_write_goes_through_a_linked_folder() {
+        use super::SyncAction;
+        let f = MovedFixture::new(false, "123").await;
+        let outside = tempfile::tempdir().unwrap();
+        let target = replace_by_link(&f, "d", outside.path());
+        f.place("ft", IN_D);
+        *f.engine.client.test_content.lock().unwrap() = Some(Box::new(|_| b"from box".to_vec()));
+        let before = f.rows().await;
+        let (relative_path, box_id) = ("d/t.txt".to_string(), "ft".to_string());
+        let folder = |path: &str| super::RemoteEntry {
+            is_dir: true,
+            ..remote_entry(path, "fd", "2025-01-01T00:00:00Z")
+        };
+        for (action, remote) in [
+            (
+                SyncAction::Download {
+                    relative_path: "d/new.txt".into(),
+                    box_id: box_id.clone(),
+                },
+                None,
+            ),
+            (
+                SyncAction::Conflict {
+                    relative_path: relative_path.clone(),
+                    box_id,
+                },
+                None,
+            ),
+            (SyncAction::DeleteLocal { relative_path }, None),
+            (
+                SyncAction::CreateLocalDir {
+                    relative_path: "d".into(),
+                },
+                Some(folder("d")),
+            ),
+            (
+                SyncAction::CreateLocalDir {
+                    relative_path: "d/sub".into(),
+                },
+                Some(folder("d/sub")),
+            ),
+        ] {
+            let out = f
+                .engine
+                .execute_single_action(0, &action, f.root.path(), remote.as_ref(), None)
+                .await;
+            let error = out.expect_err(&format!("{action:?}")).to_string();
+            assert!(
+                error.contains("d is a symbolic link"),
+                "{action:?}: {error}"
+            );
+            assert_eq!(names_in(&target), ["t.txt"], "{action:?}");
+        }
+        assert_eq!(std::fs::read(target.join("t.txt")).unwrap(), b"t");
+        let paths = |rows: &[(String, String, Option<String>, Option<String>)]| -> Vec<String> {
+            rows.iter().map(|r| r.0.clone()).collect()
+        };
+        assert_eq!(paths(&f.rows().await), paths(&before));
+    }
+
+    /// "d" was deleted on Box. What is behind a link in it is not in the root.
+    #[tokio::test]
+    async fn a_folder_delete_leaves_what_is_behind_a_link() {
+        let f = MovedFixture::new(false, "123").await;
+        let sha = {
+            let rows = state::get_all_for_root(&f.engine.pool, 0).await.unwrap();
+            rows.iter().find_map(|e| e.local_sha1.clone())
+        };
+        std::fs::create_dir_all(f.root.path().join("d/sub/empty")).unwrap();
+        std::fs::write(f.root.path().join("d/sub/x.txt"), b"t").unwrap();
+        for path in ["d/sub", "d/sub/empty"] {
+            let row = folder_entry(path);
+            state::upsert(&f.engine.pool, &row).await.unwrap();
+        }
+        let mut x = entry("d/sub/x.txt");
+        (x.box_id, x.local_sha1) = (Some("fx".into()), sha);
+        state::upsert(&f.engine.pool, &x).await.unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = replace_by_link(&f, "d/sub", outside.path());
+        f.engine
+            .sync_remote_change(0, &trash_event("fd"))
+            .await
+            .unwrap();
+        assert_eq!(names_in(&target), ["empty", "x.txt"]);
+        f.full_pass(&[("123", vec![])]).await;
+        assert_eq!(names_in(&target), ["empty", "x.txt"]);
+        assert_eq!(names_in(&f.root.path().join("d")), ["sub"]);
+        assert!(!f.tracked().await.iter().any(|p| p.starts_with('d')));
+        assert!(
+            !f.writes()
+                .iter()
+                .any(|w| w.contains('d') && !w.starts_with("upload"))
+        );
+    }
+
+    /// Only folders below the root count: the root itself may be a link.
+    #[tokio::test]
+    async fn a_root_that_is_a_link_syncs() {
+        let mut f = MovedFixture::new(false, "123").await;
+        let links = tempfile::tempdir().unwrap();
+        let link = links.path().join("root");
+        std::os::unix::fs::symlink(f.root.path(), &link).unwrap();
+        f.engine.config.sync[0].local_path = link;
+        f.place("ft", IN_D);
+        f.place("new", IN_D);
+        *f.engine.client.test_content.lock().unwrap() = Some(Box::new(|_| b"from box".to_vec()));
+        let mut new = box_item("file", "new.txt");
+        (new.id, new.sha1) = ("new".into(), Some("x".into()));
         let mut t = box_item("file", "t.txt");
         (t.id, t.sha1) = ("ft".into(), Some("x".into()));
-        f.full_pass(&[("123", vec![box_folder("fd", "d")]), ("fd", vec![t])])
-            .await;
-        let deletes: Vec<_> = f
-            .writes()
-            .into_iter()
-            .filter(|w| w.starts_with("delete"))
-            .collect();
-        assert_eq!(deletes, ["delete file ft", "delete folder fd"]);
+        let mut n = box_folder("fn", "n");
+        n.etag = Some("1".into());
+        f.full_pass(&[
+            ("123", vec![box_folder("fd", "d"), n]),
+            ("fd", vec![t, new]),
+            ("fn", vec![]),
+        ])
+        .await;
+        let root = f.root.path();
+        assert_eq!(std::fs::read(root.join("d/new.txt")).unwrap(), b"from box");
+        assert!(root.join("n").is_dir());
+        state::suspend(&f.engine.pool, 0, "empty").await.unwrap();
+        let out = f.engine.resume_root(0).await.unwrap();
+        assert!(matches!(out, super::ResumeOutcome::Resumed), "{out:?}");
     }
 
     /// A web link on Box has the name of a local file without a row. The link
@@ -7776,9 +8064,9 @@ mod guard_tests {
         assert_eq!(f.tracked().await, ["d"]);
     }
 
-    /// The alert names the one way in which a resume deletes on Box.
+    /// The alert says what counts as present, and that a resume is safe.
     #[tokio::test]
-    async fn two_way_alert_warns_of_links() {
+    async fn two_way_alert_names_links() {
         let root = tempfile::tempdir().unwrap();
         let tokens = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("keep.txt"), b"x").unwrap();
@@ -7787,7 +8075,14 @@ mod guard_tests {
         let engine = targeted_engine(root.path(), tokens.path(), &[], &[], pool);
         engine.sync_root(0).await.unwrap();
         let text = std::fs::read_to_string(root.path().join(ALERT_FILENAME)).unwrap();
-        assert!(text.contains("symbolic link"), "{text}");
+        assert!(
+            text.contains("a symbolic link in its place does not count"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Neither option deletes anything on Box."),
+            "{text}"
+        );
     }
 
     /// The share was unmounted while Box was listed: the first check passed,

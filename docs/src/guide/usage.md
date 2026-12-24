@@ -96,10 +96,7 @@ A folder that holds only symbolic links, special files such as sockets, or
 items outside the rules counts as empty.
 
 Once suspended, no further deletions are sent to Box. For a root that syncs both
-ways, the two recovery commands below do not delete Box content, with one
-exception: `boxyncd resume` accepts a tracked file or folder that was replaced
-by a symbolic link, and the sync after it deletes that item, with the tracked
-files in it, on Box. Replace such links with the real files first. For an
+ways, the two recovery commands below do not delete Box content. For an
 [upload-only root](configuration.md#upload-only-roots), the sync after every
 `resume` moves Box items inside the rules that do not exist locally to the Box
 trash, for example files added on Box in the meantime. With a `filter_file` it
@@ -114,18 +111,21 @@ boxyncd resume --from-box   # re-download everything from Box instead
 
 `boxyncd resume` is for when you've put every tracked file back locally
 (e.g. restored from a backup or trash). It's refused if any tracked file is
-still missing. For an upload-only root the refusal lists the first ten missing
-paths and the total. There, a tracked path also counts as missing when it or a
-folder above it is now a symbolic link, or when a folder has taken the place of
+still missing, and lists the first ten missing paths and the total. A tracked
+path also counts as missing when it or a folder above it, below the local folder
+of the root, is now a symbolic link, or when a folder has taken the place of
 a file or a file the place of a folder. The command is also refused when a
-tracked path of an upload-only root cannot be read.
+tracked path cannot be read.
 
 For an [upload-only root](configuration.md#upload-only-roots) `resume --from-box` is refused, because such a root never takes files from Box. A new upload-only root whose folder is empty or missing is not suspended: it waits.
 
 `boxyncd resume --from-box` is for when the local copy is gone or incomplete
 and you'd rather boxyncd re-download it from Box. It's refused if a file that
 *is* present locally has been modified since the last sync, so you don't
-accidentally overwrite local edits — resolve those first, then retry.
+accidentally overwrite local edits — resolve those first, then retry. A symbolic
+link in the place of a file is replaced by the file from Box; the file it points
+to stays. Remove a link in the place of a folder first: boxyncd downloads nothing
+behind it, and the log shows `the folder … is a symbolic link`.
 
 If files of an upload-only root were deleted locally on purpose, accept them as
 deleted:

@@ -1276,9 +1276,9 @@ fn from_box_command(cfg: &config::Config, root: Option<&config::SyncRoot>) -> St
     command
 }
 
-/// Why `resume` refuses a root whose tracked paths are `missing` locally. For
-/// an upload-only root this names the first of them, so that an admin can
-/// judge whether they may be deleted on Box.
+/// Why `resume` refuses a root whose tracked paths are `missing` locally, with
+/// the first of them: an admin can look for links, or judge whether the files
+/// of an upload-only root may be deleted on Box.
 fn missing_refusal(cfg: &config::Config, root_index: usize, missing: &[String]) -> String {
     let root = &cfg.sync[root_index];
     let advice = if root.is_upload_only() {
@@ -1289,7 +1289,9 @@ fn missing_refusal(cfg: &config::Config, root_index: usize, missing: &[String]) 
         )
     } else {
         format!(
-            "Restore the folder fully, or use `{}`.",
+            "Restore the folder fully, or use `{}`. \
+             A symbolic link in the place of a file or folder counts as missing; \
+             remove one in the place of a folder first, nothing is downloaded behind it.",
             from_box_command(cfg, Some(root))
         )
     };
@@ -1298,9 +1300,7 @@ fn missing_refusal(cfg: &config::Config, root_index: usize, missing: &[String]) 
         root.local_path.display(),
         missing.len()
     );
-    if root.is_upload_only() {
-        push_first_paths(&mut text, "missing", missing);
-    }
+    push_first_paths(&mut text, "missing", missing);
     text
 }
 
@@ -1396,17 +1396,22 @@ mod tests {
     }
 
     #[test]
-    fn resume_refusal_names_missing_paths_of_an_upload_only_root() {
+    fn resume_refusal_names_missing_paths() {
         let cfg = both_directions();
         let missing: Vec<String> = (10..22).map(|i| format!("d/{i}.txt")).collect();
 
+        let two_way = missing_refusal(&cfg, 0, &missing);
+        let two_way: Vec<&str> = two_way.lines().collect();
         assert_eq!(
-            missing_refusal(&cfg, 0, &missing),
+            two_way[0],
             "refused: /b — 12 tracked file(s) still missing locally. \
-             Restore the folder fully, or use `boxyncd resume --from-box /b`."
+             Restore the folder fully, or use `boxyncd resume --from-box /b`. \
+             A symbolic link in the place of a file or folder counts as missing; \
+             remove one in the place of a folder first, nothing is downloaded behind it."
         );
         let text = missing_refusal(&cfg, 1, &missing);
         let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(two_way[1..], lines[1..]);
         assert_eq!(
             lines[0],
             "refused: /u — 12 tracked file(s) still missing locally. \
@@ -1622,7 +1627,7 @@ mod tests {
     /// The sync does not follow symbolic links, so what is behind one gets
     /// deleted on Box; neither does it take a folder for the tracked file.
     #[tokio::test]
-    async fn plain_resume_of_an_upload_only_root_needs_the_tracked_items() {
+    async fn plain_resume_needs_the_tracked_items() {
         let restore =
             |root: &std::path::Path| std::fs::write(root.join("d/gone.txt"), b"k").unwrap();
         let link = |root: &std::path::Path| {
@@ -1635,13 +1640,12 @@ mod tests {
         let resume = ResumeMode::Restored;
 
         let refused = (1, Vec::new(), true);
-        assert_eq!(run_resume_mode(resume, UPLOAD, link).await, refused);
-        assert_eq!(run_resume_mode(resume, UPLOAD, folder).await, refused);
-        let (exit, _, suspended) = run_resume_mode(resume, UPLOAD, restore).await;
-        assert_eq!((exit, suspended), (0, false));
-        // A two-way root is checked as before.
-        let (exit, _, suspended) = run_resume_mode(resume, "", link).await;
-        assert_eq!((exit, suspended), (0, false));
+        for direction in [UPLOAD, ""] {
+            assert_eq!(run_resume_mode(resume, direction, link).await, refused);
+            assert_eq!(run_resume_mode(resume, direction, folder).await, refused);
+            let (exit, _, suspended) = run_resume_mode(resume, direction, restore).await;
+            assert_eq!((exit, suspended), (0, false));
+        }
     }
 
     #[tokio::test]
