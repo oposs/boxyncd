@@ -167,7 +167,7 @@ impl BoxClient {
 
         if metadata.len() >= CHUNKED_UPLOAD_THRESHOLD {
             return self
-                .chunked_upload_version(file_id, local_path, content_modified_at)
+                .chunked_upload_version(file_id, etag, local_path, content_modified_at)
                 .await;
         }
 
@@ -374,33 +374,37 @@ impl BoxClient {
         Ok(part_resp.part)
     }
 
-    /// Commit a chunked upload session.
+    /// Commit a chunked upload session. With `etag`, of the version that a new
+    /// version replaces, it fails when Box has another one by now.
     async fn commit_upload(
         &self,
         session_id: &str,
         parts: Vec<UploadPart>,
         file_sha1: &[u8],
         content_modified_at: Option<&str>,
+        etag: Option<&str>,
     ) -> Result<BoxFile> {
         let digest_header = format!("sha={}", base64_encode(file_sha1));
-
-        let commit = CommitRequest {
-            parts,
-            attributes: CommitAttributes {
-                content_modified_at: content_modified_at.map(String::from),
-            },
+        let send = async |parts| {
+            let mut req = self
+                .upload_request(
+                    Method::POST,
+                    &format!("/files/upload_sessions/{session_id}/commit"),
+                )
+                .header("digest", &digest_header);
+            if let Some(etag) = etag {
+                req = req.header("if-match", etag);
+            }
+            let commit = CommitRequest {
+                parts,
+                attributes: CommitAttributes {
+                    content_modified_at: content_modified_at.map(String::from),
+                },
+            };
+            req.json(&commit).send().await
         };
 
-        let resp = self
-            .upload_request(
-                Method::POST,
-                &format!("/files/upload_sessions/{session_id}/commit"),
-            )
-            .header("digest", &digest_header)
-            .json(&commit)
-            .send()
-            .await
-            .context("Failed to commit upload")?;
+        let mut resp = send(parts).await.context("Failed to commit upload")?;
 
         // Box may return 202 Accepted — need to retry after delay
         if resp.status() == reqwest::StatusCode::ACCEPTED {
@@ -412,32 +416,14 @@ impl BoxClient {
                 .unwrap_or(2);
             tokio::time::sleep(std::time::Duration::from_secs(retry_after)).await;
 
-            // Retry the commit
-            let resp2 = self
-                .upload_request(
-                    Method::POST,
-                    &format!("/files/upload_sessions/{session_id}/commit"),
-                )
-                .header("digest", &digest_header)
-                .json(&CommitRequest {
-                    parts: vec![], // Box remembers parts from first attempt
-                    attributes: CommitAttributes {
-                        content_modified_at: content_modified_at.map(String::from),
-                    },
-                })
-                .send()
+            // Box remembers parts from first attempt
+            resp = send(vec![])
                 .await
                 .context("Failed to commit upload (retry)")?;
+        }
 
-            let upload_resp: UploadResponse = resp2
-                .json()
-                .await
-                .context("Failed to parse commit response")?;
-            return upload_resp
-                .entries
-                .into_iter()
-                .next()
-                .context("Commit response contained no file entries");
+        if resp.status() == reqwest::StatusCode::PRECONDITION_FAILED {
+            anyhow::bail!("The file was modified remotely (etag mismatch)");
         }
 
         let upload_resp: UploadResponse = resp
@@ -470,7 +456,7 @@ impl BoxClient {
 
         let (parts, sha1) = self.upload_all_parts(&session, &file_data).await?;
 
-        self.commit_upload(&session.id, parts, &sha1, content_modified_at)
+        self.commit_upload(&session.id, parts, &sha1, content_modified_at, None)
             .await
     }
 
@@ -478,6 +464,7 @@ impl BoxClient {
     async fn chunked_upload_version(
         &self,
         file_id: &str,
+        etag: Option<&str>,
         local_path: &Path,
         content_modified_at: Option<&str>,
     ) -> Result<BoxFile> {
@@ -492,7 +479,7 @@ impl BoxClient {
 
         let (parts, sha1) = self.upload_all_parts(&session, &file_data).await?;
 
-        self.commit_upload(&session.id, parts, &sha1, content_modified_at)
+        self.commit_upload(&session.id, parts, &sha1, content_modified_at, etag)
             .await
     }
 

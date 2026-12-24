@@ -8571,6 +8571,75 @@ mod guard_tests {
         );
     }
 
+    /// A large local version is sent in parts. Box got a newer version after
+    /// the listing ("e2"): the commit must be refused, and the next pass finds
+    /// a new conflict.
+    #[tokio::test]
+    async fn large_upload_does_not_replace_a_newer_box_version() {
+        use crate::box_api::client::test_upload::serve;
+        for (etag, busy) in [("e2", false), ("e2", true), ("e1", true)] {
+            let case = format!("{etag}, busy {busy}");
+            let mut c = ConflictFixture::new().await;
+            let expires = chrono::Utc::now() + chrono::Duration::hours(1);
+            let token = serde_json::json!({
+                "access_token": "a", "refresh_token": "r", "expires_at": expires
+            });
+            let tokens = c.f._tokens.path();
+            std::fs::write(tokens.join("tokens.json"), token.to_string()).unwrap();
+            let (pool, config) = (c.f.engine.pool.clone(), c.f.engine.config.clone());
+            c.f.engine = offline_engine_with(pool, tokens, config);
+            let client = c.f.engine.client.clone();
+            *client.test_files.lock().unwrap() = Some(Default::default());
+            *client.test_folder_info.lock().unwrap() = Some(Default::default());
+            *client.test_writes.lock().unwrap() = Some(Vec::new());
+            c.f.place("fd", IN_ROOT);
+            c.box_has(b"from box");
+            // The copy stays out of the way.
+            c.f.engine.config.sync[0].exclude = vec!["*Conflicted Copy*".into()];
+            let file = c.dir.join("t.txt");
+            let size = 20 * 1024 * 1024;
+            let grow = std::fs::File::options().write(true).open(&file).unwrap();
+            grow.set_len(size).unwrap();
+            drop(grow);
+
+            let mut lists = c.listing(None);
+            lists[1].1[0].etag = Some("e1".into());
+            c.f.full_pass(&lists).await;
+            let baseline = Some(crate::util::hash::sha1_of(b"from box"));
+            assert_eq!(c.row().await.remote_sha1, baseline, "{case}");
+
+            let (base, commits) = serve(etag, busy).await;
+            *client.test_upload_base.lock().unwrap() = Some(base);
+            let writes = client.test_writes.lock().unwrap().take();
+            c.f.full_pass(&lists).await;
+            let sent = commits.lock().unwrap().clone();
+            assert_eq!(
+                sent,
+                vec![Some("e1".to_string()); 1 + busy as usize],
+                "{case}"
+            );
+            *client.test_writes.lock().unwrap() = writes;
+
+            let row = c.row().await;
+            if etag == "e1" {
+                assert_eq!(row.sync_status, "synced", "{case}");
+                assert_eq!(row.remote_sha1.as_deref(), Some("sent"), "{case}");
+                continue;
+            }
+            assert_eq!(row.sync_status, "error", "{case}");
+            assert!(row.last_error.unwrap().contains("etag mismatch"), "{case}");
+            assert_eq!(row.remote_sha1, baseline, "{case}");
+            assert_eq!(row.local_sha1, baseline, "{case}");
+            tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+            c.box_has(b"third");
+            assert_eq!(c.pass(None).await, Vec::<String>::new(), "{case}");
+            let contents = c.contents();
+            assert!(contents.contains(&"third".to_string()), "{case}");
+            assert_eq!(contents.len(), 3, "{case}");
+            assert_eq!(std::fs::metadata(&file).unwrap().len(), size, "{case}");
+        }
+    }
+
     /// Versions up to 0.11 recorded the local version of a conflict as synced.
     /// A newer Box version must not replace it after the upgrade.
     #[tokio::test]
