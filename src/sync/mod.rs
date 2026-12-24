@@ -7793,7 +7793,7 @@ mod guard_tests {
             f.box_change("ft", "t.txt").await;
             f.box_change("new", "new.txt").await;
             f.engine
-                .sync_remote_change(0, &trash_event("ft"))
+                .sync_remote_change(0, &box_trash_event("ft"))
                 .await
                 .unwrap();
             assert_eq!(
@@ -7804,15 +7804,6 @@ mod guard_tests {
             assert_eq!(f.rows().await, before, "upload only {upload_only}");
             assert_eq!(names_in(&target), ["mine.txt", "t.txt"]);
             assert_eq!(std::fs::read(target.join("t.txt")).unwrap(), b"edited");
-        }
-    }
-
-    fn trash_event(id: &str) -> super::RemoteEvent {
-        super::RemoteEvent {
-            event_type: "ITEM_TRASH".into(),
-            box_id: Some(id.into()),
-            name: None,
-            parent_id: None,
         }
     }
 
@@ -7898,7 +7889,7 @@ mod guard_tests {
         let outside = tempfile::tempdir().unwrap();
         let target = replace_by_link(&f, "d/sub", outside.path());
         f.engine
-            .sync_remote_change(0, &trash_event("fd"))
+            .sync_remote_change(0, &box_trash_event("fd"))
             .await
             .unwrap();
         assert_eq!(names_in(&target), ["empty", "x.txt"]);
