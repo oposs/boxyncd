@@ -5046,7 +5046,17 @@ mod guard_tests {
         log_of(tracing::Level::WARN, run).await
     }
 
+    /// What `run` logs on this thread, down to `level`.
+    ///
+    /// Whether a log line is enabled is cached for all threads when the first
+    /// one reaches it. While this function has the only subscriber, tracing
+    /// asks just the one of that thread, and without any it caches "never",
+    /// here too. The global subscriber enables everything and writes nothing.
     async fn log_of<T>(level: tracing::Level, run: impl Future<Output = T>) -> String {
+        static ENABLE_ALL: std::sync::Once = std::sync::Once::new();
+        ENABLE_ALL.call_once(|| {
+            tracing::subscriber::set_global_default(tracing_subscriber::registry()).unwrap();
+        });
         #[derive(Clone, Default)]
         struct Buffer(Arc<std::sync::Mutex<Vec<u8>>>);
         impl std::io::Write for Buffer {
@@ -5070,6 +5080,22 @@ mod guard_tests {
         drop(guard);
         let bytes = buffer.0.lock().unwrap().clone();
         String::from_utf8(bytes).unwrap()
+    }
+
+    /// Another test thread can be the first to reach a log line, and it has no
+    /// subscriber: the line must still get into the log of this thread.
+    #[tokio::test]
+    async fn log_of_sees_a_line_that_another_thread_reached_first() {
+        fn line() {
+            tracing::warn!("reached by two threads");
+        }
+        let log = warnings_of(async {
+            std::thread::spawn(line).join().unwrap();
+            line();
+            true
+        })
+        .await;
+        assert_eq!(log.matches("reached by two threads").count(), 1, "{log}");
     }
 
     #[tokio::test]
