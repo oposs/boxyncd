@@ -120,8 +120,21 @@ pub async fn cleanup_trash(
     for entry in &entries {
         if let Some(ref tp) = entry.trash_path {
             let path = PathBuf::from(tp);
-            if path.exists() {
-                let result = if path.is_dir() {
+            let meta = match tokio::fs::symlink_metadata(&path).await {
+                Ok(meta) => Some(meta),
+                Err(e) if super::means_absent(&e) => None,
+                Err(e) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %e,
+                        "cannot check expired trash file, trying again later"
+                    );
+                    continue;
+                }
+            };
+            if let Some(meta) = meta {
+                // A link counts as a file: only the link itself goes.
+                let result = if meta.is_dir() {
                     tokio::fs::remove_dir_all(&path).await
                 } else {
                     tokio::fs::remove_file(&path).await
@@ -146,6 +159,7 @@ pub async fn cleanup_trash(
 }
 
 /// Recursively remove empty subdirectories in the trash base (bottom-up).
+/// Links are not followed: what they lead to is not in the trash.
 fn cleanup_empty_dirs(
     dir: &Path,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
@@ -156,7 +170,8 @@ fn cleanup_empty_dirs(
 
         while let Ok(Some(entry)) = read_dir.next_entry().await {
             let path = entry.path();
-            if path.is_dir() {
+            // The type of the entry itself, not of what a link leads to.
+            if entry.file_type().await.is_ok_and(|t| t.is_dir()) {
                 // Recurse first (bottom-up) so children are cleaned before parents
                 cleanup_empty_dirs(&path).await;
                 // remove_dir only succeeds on empty directories
@@ -164,4 +179,57 @@ fn cleanup_empty_dirs(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+    use crate::sync::guard_tests::{entry, mem_pool};
+
+    /// Record `path` as trashed long ago.
+    async fn expired(pool: &SqlitePool, path: &Path) {
+        state::upsert(pool, &entry("a.txt")).await.unwrap();
+        sqlx::query("UPDATE sync_entries SET trashed_at = '2020-01-01T00:00:00Z', trash_path = ?")
+            .bind(path.to_string_lossy())
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cleanup_does_not_leave_the_trash_through_a_link() {
+        let (trash, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::create_dir(outside.path().join("empty")).unwrap();
+        std::fs::create_dir_all(trash.path().join("2020-01-01/d")).unwrap();
+        symlink(outside.path(), trash.path().join("link")).unwrap();
+        let pool = mem_pool().await;
+        expired(&pool, &trash.path().join("2020-01-01/d/a.txt")).await;
+
+        cleanup_trash(&pool, 0, trash.path(), 30).await.unwrap();
+
+        assert!(outside.path().join("empty").is_dir());
+        assert!(trash.path().join("link").is_symlink());
+        assert!(!trash.path().join("2020-01-01").exists());
+    }
+
+    #[tokio::test]
+    async fn expired_link_is_removed_as_a_link() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("f"), b"f").unwrap();
+        for target in ["f", "", "gone"] {
+            let trash = tempfile::tempdir().unwrap();
+            let link = trash.path().join("a.txt");
+            symlink(outside.path().join(target), &link).unwrap();
+            let pool = mem_pool().await;
+            expired(&pool, &link).await;
+
+            cleanup_trash(&pool, 0, trash.path(), 30).await.unwrap();
+
+            assert!(!link.is_symlink(), "link to {target:?} stayed");
+            assert!(outside.path().join("f").is_file());
+            assert!(!state::has_rows(&pool, 0).await.unwrap());
+        }
+    }
 }

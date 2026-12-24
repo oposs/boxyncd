@@ -2,7 +2,6 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use reqwest::Method;
-use tokio::io::AsyncWriteExt;
 
 use super::client::BoxClient;
 use super::types::{
@@ -16,12 +15,28 @@ const CHUNKED_UPLOAD_THRESHOLD: u64 = 20 * 1024 * 1024;
 impl BoxClient {
     /// Get file metadata.
     pub async fn get_file(&self, file_id: &str) -> Result<BoxFile> {
+        #[cfg(test)]
+        if let Some(files) = self.test_files.lock().unwrap().as_ref() {
+            if let Some(during) = self.test_during.lock().unwrap().as_mut() {
+                during(&format!("file {file_id}"));
+            }
+            self.test_reads
+                .lock()
+                .unwrap()
+                .push(format!("file {file_id}"));
+            return files
+                .get(file_id)
+                .cloned()
+                .with_context(|| format!("no test file {file_id}"));
+        }
+
         let resp = self
             .api_request(
                 Method::GET,
                 &format!(
                     "/files/{file_id}?fields=id,name,etag,sha1,size,\
-                     modified_at,content_modified_at,parent,file_version,item_status"
+                     modified_at,content_modified_at,parent,file_version,item_status,\
+                     path_collection"
                 ),
             )
             .send()
@@ -31,30 +46,20 @@ impl BoxClient {
         resp.json().await.context("Failed to parse file response")
     }
 
-    /// Download a file to a local path (atomic: writes to .tmp then renames).
-    pub async fn download_file(&self, file_id: &str, dest: &Path) -> Result<()> {
+    /// Fetch the content of a file.
+    pub async fn download_file(&self, file_id: &str) -> Result<Vec<u8>> {
+        #[cfg(test)]
+        if let Some(content) = self.test_content.lock().unwrap().as_mut() {
+            return Ok(content(file_id));
+        }
+
         let resp = self
             .api_request(Method::GET, &format!("/files/{file_id}/content"))
             .send()
             .await
             .with_context(|| format!("Failed to download file {file_id}"))?;
-
-        let tmp_path = dest.with_extension("boxyncd.tmp");
-
-        let mut file = tokio::fs::File::create(&tmp_path)
-            .await
-            .with_context(|| format!("Failed to create temp file: {}", tmp_path.display()))?;
-
         let bytes = resp.bytes().await.context("Failed to read download body")?;
-        file.write_all(&bytes).await?;
-        file.flush().await?;
-        drop(file);
-
-        tokio::fs::rename(&tmp_path, dest)
-            .await
-            .with_context(|| format!("Failed to rename temp file to {}", dest.display()))?;
-
-        Ok(())
+        Ok(bytes.into())
     }
 
     /// Upload a new file to Box. Automatically chooses direct or chunked upload.
@@ -65,6 +70,13 @@ impl BoxClient {
         remote_name: &str,
         content_modified_at: Option<&str>,
     ) -> Result<BoxFile> {
+        #[cfg(test)]
+        if self.test_write(format!("upload {remote_name} to {parent_id}")) {
+            return Ok(serde_json::from_value(
+                serde_json::json!({"id": "new", "name": remote_name, "size": 1}),
+            )?);
+        }
+
         let metadata = tokio::fs::metadata(local_path)
             .await
             .with_context(|| format!("Cannot stat {}", local_path.display()))?;
@@ -141,13 +153,21 @@ impl BoxClient {
         local_path: &Path,
         content_modified_at: Option<&str>,
     ) -> Result<BoxFile> {
+        #[cfg(test)]
+        if self.test_write(format!("upload version {file_id}")) {
+            return Ok(serde_json::from_value(serde_json::json!({
+                "id": file_id, "name": "f", "size": 1, "sha1": "sent", "etag": "sent",
+                "content_modified_at": content_modified_at
+            }))?);
+        }
+
         let metadata = tokio::fs::metadata(local_path)
             .await
             .with_context(|| format!("Cannot stat {}", local_path.display()))?;
 
         if metadata.len() >= CHUNKED_UPLOAD_THRESHOLD {
             return self
-                .chunked_upload_version(file_id, local_path, content_modified_at)
+                .chunked_upload_version(file_id, etag, local_path, content_modified_at)
                 .await;
         }
 
@@ -211,6 +231,13 @@ impl BoxClient {
         file_id: &str,
         content_modified_at: &str,
     ) -> Result<BoxFile> {
+        #[cfg(test)]
+        if self.test_write(format!("set time {file_id} {content_modified_at}")) {
+            return Ok(serde_json::from_value(
+                serde_json::json!({"id": file_id, "name": "f", "size": 1}),
+            )?);
+        }
+
         #[derive(serde::Serialize)]
         struct UpdateBody {
             content_modified_at: String,
@@ -238,6 +265,11 @@ impl BoxClient {
 
     /// Delete a file on Box.
     pub async fn delete_file(&self, file_id: &str, etag: Option<&str>) -> Result<()> {
+        #[cfg(test)]
+        if self.test_write(format!("delete file {file_id}")) {
+            return Ok(());
+        }
+
         let mut req = self.api_request(Method::DELETE, &format!("/files/{file_id}"));
         if let Some(etag) = etag {
             req = req.header("if-match", etag);
@@ -248,17 +280,11 @@ impl BoxClient {
             .await
             .with_context(|| format!("Failed to delete file {file_id}"))?;
 
-        let status = resp.status();
-        let body = if status.is_success() {
-            String::new()
-        } else {
-            resp.text().await.unwrap_or_default()
-        };
-        super::client::delete_outcome(
-            status,
-            &body,
+        super::client::delete_response(
+            resp,
             &format!("File {file_id} was modified remotely (etag mismatch)"),
         )
+        .await
     }
 
     // --- Chunked upload ---
@@ -348,33 +374,37 @@ impl BoxClient {
         Ok(part_resp.part)
     }
 
-    /// Commit a chunked upload session.
+    /// Commit a chunked upload session. With `etag`, of the version that a new
+    /// version replaces, it fails when Box has another one by now.
     async fn commit_upload(
         &self,
         session_id: &str,
         parts: Vec<UploadPart>,
         file_sha1: &[u8],
         content_modified_at: Option<&str>,
+        etag: Option<&str>,
     ) -> Result<BoxFile> {
         let digest_header = format!("sha={}", base64_encode(file_sha1));
-
-        let commit = CommitRequest {
-            parts,
-            attributes: CommitAttributes {
-                content_modified_at: content_modified_at.map(String::from),
-            },
+        let send = async |parts| {
+            let mut req = self
+                .upload_request(
+                    Method::POST,
+                    &format!("/files/upload_sessions/{session_id}/commit"),
+                )
+                .header("digest", &digest_header);
+            if let Some(etag) = etag {
+                req = req.header("if-match", etag);
+            }
+            let commit = CommitRequest {
+                parts,
+                attributes: CommitAttributes {
+                    content_modified_at: content_modified_at.map(String::from),
+                },
+            };
+            req.json(&commit).send().await
         };
 
-        let resp = self
-            .upload_request(
-                Method::POST,
-                &format!("/files/upload_sessions/{session_id}/commit"),
-            )
-            .header("digest", &digest_header)
-            .json(&commit)
-            .send()
-            .await
-            .context("Failed to commit upload")?;
+        let mut resp = send(parts).await.context("Failed to commit upload")?;
 
         // Box may return 202 Accepted — need to retry after delay
         if resp.status() == reqwest::StatusCode::ACCEPTED {
@@ -386,32 +416,14 @@ impl BoxClient {
                 .unwrap_or(2);
             tokio::time::sleep(std::time::Duration::from_secs(retry_after)).await;
 
-            // Retry the commit
-            let resp2 = self
-                .upload_request(
-                    Method::POST,
-                    &format!("/files/upload_sessions/{session_id}/commit"),
-                )
-                .header("digest", &digest_header)
-                .json(&CommitRequest {
-                    parts: vec![], // Box remembers parts from first attempt
-                    attributes: CommitAttributes {
-                        content_modified_at: content_modified_at.map(String::from),
-                    },
-                })
-                .send()
+            // Box remembers parts from first attempt
+            resp = send(vec![])
                 .await
                 .context("Failed to commit upload (retry)")?;
+        }
 
-            let upload_resp: UploadResponse = resp2
-                .json()
-                .await
-                .context("Failed to parse commit response")?;
-            return upload_resp
-                .entries
-                .into_iter()
-                .next()
-                .context("Commit response contained no file entries");
+        if resp.status() == reqwest::StatusCode::PRECONDITION_FAILED {
+            anyhow::bail!("The file was modified remotely (etag mismatch)");
         }
 
         let upload_resp: UploadResponse = resp
@@ -444,7 +456,7 @@ impl BoxClient {
 
         let (parts, sha1) = self.upload_all_parts(&session, &file_data).await?;
 
-        self.commit_upload(&session.id, parts, &sha1, content_modified_at)
+        self.commit_upload(&session.id, parts, &sha1, content_modified_at, None)
             .await
     }
 
@@ -452,6 +464,7 @@ impl BoxClient {
     async fn chunked_upload_version(
         &self,
         file_id: &str,
+        etag: Option<&str>,
         local_path: &Path,
         content_modified_at: Option<&str>,
     ) -> Result<BoxFile> {
@@ -466,7 +479,7 @@ impl BoxClient {
 
         let (parts, sha1) = self.upload_all_parts(&session, &file_data).await?;
 
-        self.commit_upload(&session.id, parts, &sha1, content_modified_at)
+        self.commit_upload(&session.id, parts, &sha1, content_modified_at, etag)
             .await
     }
 

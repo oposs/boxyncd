@@ -86,6 +86,38 @@ pub async fn get_below(
     Ok(rows.iter().map(SyncEntry::from_row).collect())
 }
 
+/// The migration that drops or resets the rows that older versions wrote for a
+/// conflict.
+pub(crate) const CONFLICT_COPIES_MIGRATION: i64 = 20261224000000;
+
+const CONFLICT_COPIES_SQL: &str =
+    include_str!("../../migrations/20261224000000_forget_conflict_copies.sql");
+
+/// Like [`get_all_for_root`], as [`CONFLICT_COPIES_MIGRATION`] leaves the rows,
+/// for a database that is opened read-only and may not be migrated yet. The
+/// migration then runs on a copy in memory, whose rows have IDs of their own.
+pub async fn get_all_migrated(pool: &SqlitePool, root_index: i64) -> Result<Vec<SyncEntry>> {
+    let entries = get_all_for_root(pool, root_index).await?;
+    let migrated: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version = ?)")
+            .bind(CONFLICT_COPIES_MIGRATION)
+            .fetch_one(pool)
+            .await
+            .context("Failed to look for the migration of older conflicts")?;
+    if migrated {
+        return Ok(entries);
+    }
+    let copy = crate::db::memory_db().await?;
+    for entry in &entries {
+        upsert(&copy, entry).await?;
+    }
+    sqlx::raw_sql(CONFLICT_COPIES_SQL)
+        .execute(&copy)
+        .await
+        .context("Failed to migrate a copy of the sync entries")?;
+    get_all_for_root(&copy, root_index).await
+}
+
 /// How many sync entries a root has (what `get_all_for_root` would return).
 pub async fn count_for_root(pool: &SqlitePool, root_index: i64) -> Result<u64> {
     let n: i64 = sqlx::query_scalar(
@@ -98,26 +130,45 @@ pub async fn count_for_root(pool: &SqlitePool, root_index: i64) -> Result<u64> {
     Ok(n as u64)
 }
 
+/// Whether a root has any row, also of an item in the local trash.
+pub async fn has_rows(pool: &SqlitePool, root_index: i64) -> Result<bool> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sync_entries WHERE sync_root_index = ?)")
+        .bind(root_index)
+        .fetch_one(pool)
+        .await
+        .context("Failed to look for sync entries")
+}
+
 /// Look up a sync entry by (root_index, relative_path).
+///
+/// Like every lookup here but `has_rows` and `get_expired_trash`, it leaves
+/// out the rows of files in the local trash. Such a row only times the cleanup
+/// of the copy there: it says nothing about its path or its Box item, which
+/// may both be in use again. `upsert` takes it over for a new item at the path.
 pub async fn get_by_path(
     pool: &SqlitePool,
     root_index: i64,
     relative_path: &str,
 ) -> Result<Option<SyncEntry>> {
-    let row =
-        sqlx::query("SELECT * FROM sync_entries WHERE sync_root_index = ? AND relative_path = ?")
-            .bind(root_index)
-            .bind(relative_path)
-            .fetch_optional(pool)
-            .await
-            .context("Failed to fetch sync entry by path")?;
+    let row = sqlx::query(
+        "SELECT * FROM sync_entries \
+             WHERE sync_root_index = ? AND relative_path = ? AND trashed_at IS NULL",
+    )
+    .bind(root_index)
+    .bind(relative_path)
+    .fetch_optional(pool)
+    .await
+    .context("Failed to fetch sync entry by path")?;
 
     Ok(row.as_ref().map(SyncEntry::from_row))
 }
 
 /// Insert or update a sync entry (upsert on sync_root_index + relative_path).
+///
+/// `last_sync_at` is now if the entry has none. For a file whose content was
+/// read before, the entry must say when: see the module `observed`.
 pub async fn upsert(pool: &SqlitePool, e: &SyncEntry) -> Result<i64> {
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = || chrono::Utc::now().to_rfc3339();
 
     let result = sqlx::query(
         r#"INSERT INTO sync_entries (
@@ -158,7 +209,7 @@ pub async fn upsert(pool: &SqlitePool, e: &SyncEntry) -> Result<i64> {
     .bind(&e.local_modified_at)
     .bind(e.local_size)
     .bind(&e.sync_status)
-    .bind(&now)
+    .bind(e.last_sync_at.clone().unwrap_or_else(now))
     .bind(&e.last_error)
     .bind(e.retry_count)
     .execute(pool)
@@ -166,6 +217,32 @@ pub async fn upsert(pool: &SqlitePool, e: &SyncEntry) -> Result<i64> {
     .context("Failed to upsert sync entry")?;
 
     Ok(result.last_insert_rowid())
+}
+
+/// A look at a local file that still has the content of its row.
+pub struct LocalLook<'a> {
+    pub row: &'a SyncEntry,
+    pub modified_at: &'a str,
+    pub known_at: String,
+}
+
+/// Record `looks` in the rows that nobody wrote since they were read.
+pub async fn record_local_looks(pool: &SqlitePool, looks: &[LocalLook<'_>]) -> Result<()> {
+    let mut tx = pool.begin().await.context("Failed to begin transaction")?;
+    for look in looks {
+        sqlx::query(
+            "UPDATE sync_entries SET last_sync_at = ?, local_modified_at = ?
+             WHERE id = ? AND last_sync_at IS ?",
+        )
+        .bind(&look.known_at)
+        .bind(look.modified_at)
+        .bind(look.row.id)
+        .bind(&look.row.last_sync_at)
+        .execute(&mut *tx)
+        .await
+        .context("Failed to record a look at a local file")?;
+    }
+    tx.commit().await.context("Failed to commit looks at files")
 }
 
 /// Delete a sync entry by ID.
@@ -193,11 +270,12 @@ pub async fn set_error(pool: &SqlitePool, entry_id: i64, error: &str) -> Result<
 
 /// Look up a sync entry by its Box ID (any root).
 pub async fn get_by_box_id_any_root(pool: &SqlitePool, box_id: &str) -> Result<Option<SyncEntry>> {
-    let row = sqlx::query("SELECT * FROM sync_entries WHERE box_id = ? LIMIT 1")
-        .bind(box_id)
-        .fetch_optional(pool)
-        .await
-        .context("Failed to fetch sync entry by box_id")?;
+    let row =
+        sqlx::query("SELECT * FROM sync_entries WHERE box_id = ? AND trashed_at IS NULL LIMIT 1")
+            .bind(box_id)
+            .fetch_optional(pool)
+            .await
+            .context("Failed to fetch sync entry by box_id")?;
 
     Ok(row.as_ref().map(SyncEntry::from_row))
 }
@@ -218,23 +296,27 @@ pub async fn get_by_box_id(
     root_index: i64,
     box_id: &str,
 ) -> Result<Option<SyncEntry>> {
-    let row = sqlx::query("SELECT * FROM sync_entries WHERE sync_root_index = ? AND box_id = ?")
-        .bind(root_index)
-        .bind(box_id)
-        .fetch_optional(pool)
-        .await
-        .context("Failed to fetch sync entry by box_id")?;
+    let row = sqlx::query(
+        "SELECT * FROM sync_entries \
+         WHERE sync_root_index = ? AND box_id = ? AND trashed_at IS NULL",
+    )
+    .bind(root_index)
+    .bind(box_id)
+    .fetch_optional(pool)
+    .await
+    .context("Failed to fetch sync entry by box_id")?;
 
     Ok(row.as_ref().map(SyncEntry::from_row))
 }
 
 /// Find which sync root owns an item by its Box ID.
 pub async fn find_root_by_box_id(pool: &SqlitePool, box_id: &str) -> Result<Option<i64>> {
-    let row: Option<(i64,)> =
-        sqlx::query_as("SELECT sync_root_index FROM sync_entries WHERE box_id = ? LIMIT 1")
-            .bind(box_id)
-            .fetch_optional(pool)
-            .await?;
+    let row: Option<(i64,)> = sqlx::query_as(
+        "SELECT sync_root_index FROM sync_entries WHERE box_id = ? AND trashed_at IS NULL LIMIT 1",
+    )
+    .bind(box_id)
+    .fetch_optional(pool)
+    .await?;
     Ok(row.map(|r| r.0))
 }
 
@@ -485,13 +567,14 @@ pub async fn confirm_filter(
     Ok(())
 }
 
-/// Record what was last reported to the user about the filter file.
+/// Record what was last reported to the user about the filter file. Without
+/// `source_sha256` the report never counts as current and is built again.
 pub async fn record_report(
     pool: &SqlitePool,
     root_index: i64,
     key: Option<&str>,
     source_cnf: Option<&str>,
-    source_sha256: &str,
+    source_sha256: Option<&str>,
     at: &str,
 ) -> Result<()> {
     sqlx::query(
@@ -614,7 +697,7 @@ mod tests {
         confirm_filter(&pool, 0, "rules", "key1", "t")
             .await
             .unwrap();
-        record_report(&pool, 0, Some("key1"), Some("cnf"), "sha", "t")
+        record_report(&pool, 0, Some("key1"), Some("cnf"), Some("sha"), "t")
             .await
             .unwrap();
         let s = bind_filter_state(&pool, 0, "/data/box", "other.txt")
@@ -642,7 +725,7 @@ mod tests {
         bind_filter_state(&pool, 0, "/data/box", "filter.txt")
             .await
             .unwrap();
-        record_report(&pool, 0, Some("k"), Some("cnf"), "sha", "t1")
+        record_report(&pool, 0, Some("k"), Some("cnf"), Some("sha"), "t1")
             .await
             .unwrap();
         let s = get_filter_state(&pool, 0).await.unwrap().unwrap();
@@ -651,7 +734,7 @@ mod tests {
         assert_eq!(s.source_sha256.as_deref(), Some("sha"));
         assert_eq!(s.reported_at.as_deref(), Some("t1"));
 
-        record_report(&pool, 0, None, None, "sha2", "t2")
+        record_report(&pool, 0, None, None, Some("sha2"), "t2")
             .await
             .unwrap();
         let s = get_filter_state(&pool, 0).await.unwrap().unwrap();

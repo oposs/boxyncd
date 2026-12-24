@@ -7,7 +7,7 @@ use std::path::Path;
 use chrono::{DateTime, Duration, Utc};
 use sha2::{Digest, Sha256};
 
-use crate::config::SyncRoot;
+use crate::config::{Direction, SyncRoot};
 use crate::sync::reconciler::{LocalEntry, RemoteEntry, is_alert_path};
 use crate::util::glob::PatternSet;
 use crate::util::path::LegacyCharset;
@@ -16,6 +16,14 @@ use crate::util::rules::{RuleList, parse_rule_line};
 
 /// How long a report key stays valid for confirmation.
 pub const CONFIRMATION_MAX_AGE_DAYS: i64 = 7;
+
+/// The canonical text of one rule: `INC <v>` or `EXC <v>`.
+fn rule_line(rule: &Rule) -> String {
+    match rule {
+        Rule::Inc(v) => format!("INC {v}"),
+        Rule::Exc(v) => format!("EXC {v}"),
+    }
+}
 
 /// The INC/EXC lines of a filter file, in file order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -28,10 +36,7 @@ impl FilterRules {
     pub fn normalized(&self) -> String {
         self.rules
             .iter()
-            .map(|r| match r {
-                Rule::Inc(v) => format!("INC {v}"),
-                Rule::Exc(v) => format!("EXC {v}"),
-            })
+            .map(rule_line)
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -68,6 +73,10 @@ pub struct ParsedFilter {
     /// The comments come from the template of boxyncd 0.10 or older, which
     /// describes the unordered reading of INC and EXC.
     pub old_header: bool,
+    /// The comments hold what the template says about a two-way root, or
+    /// about an upload-only one.
+    pub two_way_header: bool,
+    pub upload_header: bool,
 }
 
 /// Turn the bytes of a filter file into text: BOM stripped, UTF-8 kept,
@@ -92,6 +101,8 @@ pub fn parse_filter(text: &str) -> ParsedFilter {
         cnf: None,
         errors: Vec::new(),
         old_header: text.contains(OLD_HEADER_LINE),
+        two_way_header: text.contains(TWO_WAY_HEADER_LINE),
+        upload_header: text.contains(UPLOAD_HEADER_LINE),
     };
     for (i, raw) in text.split('\n').enumerate() {
         let line = raw.trim();
@@ -136,6 +147,40 @@ pub fn rules_key(local_path: &Path, rules: &FilterRules) -> String {
     h.update(local_path.display().to_string().as_bytes());
     h.update(b"\n");
     h.update(rules.normalized().as_bytes());
+    short_hex(h)
+}
+
+/// The confirmation key of a root's filter file. For an upload-only root it
+/// also covers the direction, the Box folder and the rules in `config.toml`:
+/// they decide what is moved to the Box trash, so a change of them needs a new
+/// confirmation.
+/// For a two-way root it is `rules_key`.
+pub fn root_rules_key(root: &SyncRoot, rules: &FilterRules) -> String {
+    if !root.is_upload_only() {
+        return rules_key(&root.local_path, rules);
+    }
+    let mut h = Sha256::new();
+    // Each part carries its length, so that text moving from one part to the
+    // next gives another key.
+    let mut part = |text: &str| {
+        h.update(format!("{}\n", text.len()));
+        h.update(text);
+    };
+    part("rules-v2");
+    part(&root.local_path.display().to_string());
+    part("direction=upload");
+    part(&root.box_folder_id);
+    let config_rules = root.rule_list();
+    part(&config_rules.len().to_string());
+    for rule in &config_rules {
+        part(&rule_line(rule));
+    }
+    part(&rules.normalized());
+    short_hex(h)
+}
+
+/// The first 8 hex digits of a finished hash.
+fn short_hex(h: Sha256) -> String {
     h.finalize()
         .iter()
         .take(4)
@@ -147,6 +192,12 @@ pub fn rules_key(local_path: &Path, rules: &FilterRules) -> String {
 
 /// A comment line only the template of boxyncd 0.10 and older carries.
 const OLD_HEADER_LINE: &str = "sync only paths that match one of the INC lines";
+
+/// Text only `header_effect` of a two-way root carries.
+const TWO_WAY_HEADER_LINE: &str = "Nothing is ever deleted because of this file";
+
+/// Text only `header_effect` of an upload-only root carries.
+const UPLOAD_HEADER_LINE: &str = "Paths these lines leave out are moved to the Box trash";
 
 const HEADER: &str = "\
 # Which files of this shared folder are synced with Box.
@@ -177,29 +228,49 @@ const HEADER: &str = "\
 #   3. Save again. From then on the rules are in effect. Any change to
 #      the INC or EXC lines needs a new key from a new report.
 #
-# Nothing is ever deleted because of this file. Paths that no longer match
-# are simply left alone on both sides.
 ";
 
-pub fn template_text(local_path: &Path) -> String {
+/// What the file does to paths its rules leave out, as the header's last
+/// paragraph.
+fn header_effect(direction: Direction) -> &'static str {
+    match direction {
+        Direction::Both => {
+            "\
+# Nothing is ever deleted because of this file. Paths that no longer match
+# are simply left alone on both sides.
+"
+        }
+        Direction::Upload => {
+            "\
+# Paths these lines leave out are moved to the Box trash. Files in this
+# folder are never changed or deleted because of this file.
+"
+        }
+    }
+}
+
+pub fn template_text(local_path: &Path, direction: Direction) -> String {
+    let effect = header_effect(direction);
     format!(
-        "# boxyncd sync filter for {}\n{HEADER}#\n# Example (remove the # to use it):\n# EXC **\n# INC Projects\n# EXC Projects/Archive\n# INC Projects/Archive/2026\n",
+        "# boxyncd sync filter for {}\n{HEADER}{effect}#\n# Example (remove the # to use it):\n# EXC **\n# INC Projects\n# EXC Projects/Archive\n# INC Projects/Archive/2026\n",
         local_path.display()
     )
 }
 
 /// The file text for rules that are already confirmed, with their CNF line.
-pub fn confirmed_file_text(local_path: &Path, rules: &FilterRules, key: &str) -> String {
+pub fn confirmed_file_text(
+    local_path: &Path,
+    rules: &FilterRules,
+    key: &str,
+    direction: Direction,
+) -> String {
+    let effect = header_effect(direction);
     let mut out = format!(
-        "# boxyncd sync filter for {}\n{HEADER}\n",
+        "# boxyncd sync filter for {}\n{HEADER}{effect}\n",
         local_path.display()
     );
     for r in &rules.rules {
-        let (kw, v) = match r {
-            Rule::Inc(v) => ("INC", v),
-            Rule::Exc(v) => ("EXC", v),
-        };
-        let _ = writeln!(out, "{kw} {v}");
+        let _ = writeln!(out, "{}", rule_line(r));
     }
     let _ = writeln!(out, "CNF {key}");
     out
@@ -311,6 +382,14 @@ impl PathFilter {
         self.control_files.iter().any(|c| c.starts_with(&prefix))
     }
 
+    /// The folders on the way to the filter file and its report.
+    pub fn control_folders(&self) -> std::collections::BTreeSet<&str> {
+        self.control_files
+            .iter()
+            .flat_map(|c| c.match_indices('/').map(|(end, _)| &c[..end]))
+            .collect()
+    }
+
     pub fn verdict(&self, path: &str, is_dir: bool) -> Verdict {
         if self.is_control_file(path) || self.fixed_excludes.any_match(path) {
             return Verdict::Skip;
@@ -384,6 +463,7 @@ mod tests {
             sha1: None,
             size: 0,
             modified_at: String::new(),
+            seen: None,
         }
     }
 
@@ -554,8 +634,34 @@ mod tests {
     fn parse_filter_notices_old_header() {
         let old = "# boxyncd sync filter for /s\n#   INC <pattern>   sync only paths that match one of the INC lines\nINC a\n";
         assert!(parse_filter(old).old_header);
-        assert!(!parse_filter(&template_text(Path::new("/s"))).old_header);
+        assert!(!parse_filter(&template_text(Path::new("/s"), Direction::Both)).old_header);
         assert!(!parse_filter("INC a").old_header);
+    }
+
+    #[test]
+    fn parse_filter_notices_header_of_each_direction() {
+        let p = Path::new("/s");
+        let rules = parse_filter("INC a").rules;
+        for direction in [Direction::Both, Direction::Upload] {
+            for text in [
+                template_text(p, direction),
+                confirmed_file_text(p, &rules, "k", direction),
+            ] {
+                let parsed = parse_filter(&text);
+                assert_eq!(
+                    parsed.two_way_header,
+                    direction == Direction::Both,
+                    "{text}"
+                );
+                assert_eq!(
+                    parsed.upload_header,
+                    direction == Direction::Upload,
+                    "{text}"
+                );
+            }
+        }
+        let parsed = parse_filter("INC a");
+        assert!(!parsed.two_way_header && !parsed.upload_header);
     }
 
     #[test]
@@ -623,7 +729,7 @@ mod tests {
 
     #[test]
     fn template_explains_order() {
-        let t = template_text(Path::new("/s"));
+        let t = template_text(Path::new("/s"), Direction::Both);
         assert!(t.contains("last line that matches"), "{t}");
         for l in [
             "# EXC **",
@@ -692,16 +798,135 @@ mod tests {
         );
     }
 
+    fn root_with_rules(direction: &str, rules: &[&str]) -> SyncRoot {
+        let mut root = root_with(&[], &[], None);
+        root.direction_raw = Some(direction.into());
+        root.rules = Some(rules.iter().map(|s| s.to_string()).collect());
+        root
+    }
+
+    #[test]
+    fn root_rules_key_both_equals_rules_key() {
+        let rules = parse_filter("INC DAK\nEXC *.tmp").rules;
+        let root = root_with_rules("both", &["EXC **", "INC DAK"]);
+        assert_eq!(
+            root_rules_key(&root, &rules),
+            rules_key(&root.local_path, &rules)
+        );
+        // Fixed value: confirmations stored by earlier versions stay valid.
+        let mut h = Sha256::new();
+        h.update(format!(
+            "rules-v2\n{}\nINC DAK\nEXC *.tmp",
+            root.local_path.display()
+        ));
+        let expected: String = h.finalize()[..4]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(root_rules_key(&root, &rules), expected);
+    }
+
+    #[test]
+    fn root_rules_key_upload_changes_with_config_rules() {
+        let rules = parse_filter("INC DAK").rules;
+        let key = |direction: &str, config: &[&str]| {
+            root_rules_key(&root_with_rules(direction, config), &rules)
+        };
+        let dak = key("upload", &["EXC **", "INC DAK"]);
+        assert_eq!(dak, key("upload", &["exc  **", "INC DAK"]));
+        assert_ne!(dak, key("upload", &["EXC **", "INC DASY"]));
+        assert_ne!(dak, key("upload", &["INC DAK", "EXC **"]));
+        assert_ne!(dak, key("both", &["EXC **", "INC DAK"]));
+    }
+
+    #[test]
+    fn root_rules_key_upload_covers_the_box_folder() {
+        let rules = parse_filter("INC DAK").rules;
+        let key = |direction: &str, box_folder_id: &str| {
+            let mut root = root_with_rules(direction, &["INC *"]);
+            root.box_folder_id = box_folder_id.into();
+            root_rules_key(&root, &rules)
+        };
+        assert_ne!(key("upload", "1"), key("upload", "2"));
+        assert_eq!(key("both", "1"), key("both", "2"));
+    }
+
+    #[test]
+    fn root_rules_key_upload_covers_include_and_exclude() {
+        let rules = parse_filter("INC DAK").rules;
+        let key = |exclude: &[&str]| {
+            let mut root = root_with(&["*"], exclude, None);
+            root.direction_raw = Some("upload".into());
+            root_rules_key(&root, &rules)
+        };
+        assert_ne!(key(&["*.tmp"]), key(&["*.bak"]));
+    }
+
+    #[test]
+    fn root_rules_key_upload_keeps_parts_apart() {
+        let key = |config: &[&str], file: &str| {
+            root_rules_key(
+                &root_with_rules("upload", config),
+                &parse_filter(file).rules,
+            )
+        };
+        // A line moved from the config rules to the filter file.
+        assert_ne!(
+            key(&["INC a", "INC b"], "INC c"),
+            key(&["INC a"], "INC b\nINC c")
+        );
+        // One config entry with a line break is not two entries.
+        assert_ne!(
+            key(&["INC a\nEXC b"], "INC c"),
+            key(&["INC a", "EXC b"], "INC c")
+        );
+    }
+
+    #[test]
+    fn template_upload_text() {
+        let p = Path::new("/s");
+        let rules = parse_filter("INC a").rules;
+        let trash = "Paths these lines leave out are moved to the Box trash. Files in this\n\
+                     # folder are never changed or deleted because of this file.";
+        for upload in [
+            template_text(p, Direction::Upload),
+            confirmed_file_text(p, &rules, "k", Direction::Upload),
+        ] {
+            assert!(upload.contains(trash), "{upload}");
+            assert!(!upload.contains("Nothing is ever deleted"), "{upload}");
+            assert!(!upload.contains("left alone"), "{upload}");
+            assert!(parse_filter(&upload).errors.is_empty());
+        }
+        for both in [
+            template_text(p, Direction::Both),
+            confirmed_file_text(p, &rules, "k", Direction::Both),
+        ] {
+            assert!(
+                both.contains(
+                    "#\n# Nothing is ever deleted because of this file. Paths that no longer match\n\
+                     # are simply left alone on both sides.\n"
+                ),
+                "{both}"
+            );
+            assert!(!both.contains("Box trash"), "{both}");
+        }
+    }
+
     #[test]
     fn template_includes_nothing() {
-        let p = parse_filter(&template_text(Path::new("/s")));
+        let p = parse_filter(&template_text(Path::new("/s"), Direction::Both));
         assert!(p.errors.is_empty() && p.rules.rules.is_empty() && p.cnf.is_none());
     }
 
     #[test]
     fn confirmed_text_round_trips() {
         let r = parse_filter("INC a\nEXC b").rules;
-        let p = parse_filter(&confirmed_file_text(Path::new("/s"), &r, "0123abcd"));
+        let p = parse_filter(&confirmed_file_text(
+            Path::new("/s"),
+            &r,
+            "0123abcd",
+            Direction::Both,
+        ));
         assert!(p.errors.is_empty());
         assert_eq!(p.rules.normalized(), r.normalized());
         assert_eq!(p.cnf.as_deref(), Some("0123abcd"));

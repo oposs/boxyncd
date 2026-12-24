@@ -103,8 +103,30 @@ pub fn relative_path(base: &Path, full: &Path, charset: LegacyCharset) -> Result
 /// Map a sync key back to the path on disk. Each component is taken as UTF-8
 /// if that name exists; otherwise, if its legacy-charset byte form exists,
 /// that is used. Components that exist in neither form (new entries) stay
-/// UTF-8. ASCII keys take a fast path with no filesystem access.
+/// UTF-8. A form that cannot be checked counts as existing, so that the caller
+/// gets its error instead of "not found". ASCII keys take a fast path with no
+/// filesystem access.
 pub fn local_path(base: &Path, relative: &str, charset: LegacyCharset) -> PathBuf {
+    local_path_with(base, relative, charset, |p| {
+        std::fs::symlink_metadata(p).map(|_| ())
+    })
+}
+
+/// Whether a stat error means that there is nothing at the path.
+pub fn means_absent(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
+}
+
+/// [`local_path`] with `stat` as the look at the disk.
+fn local_path_with(
+    base: &Path,
+    relative: &str,
+    charset: LegacyCharset,
+    stat: impl Fn(&Path) -> std::io::Result<()>,
+) -> PathBuf {
     if relative.is_ascii() {
         return base.join(relative);
     }
@@ -112,12 +134,16 @@ pub fn local_path(base: &Path, relative: &str, charset: LegacyCharset) -> PathBu
     let mut resolving = true;
     for part in relative.split('/').filter(|p| !p.is_empty()) {
         let utf8 = cur.join(part);
-        if resolving && std::fs::symlink_metadata(&utf8).is_err() {
+        // A name the file system refuses, such as one that is too long in UTF-8,
+        // is not on the disk in that form, but the shorter legacy one may be.
+        let no_utf8 =
+            |e: std::io::Error| means_absent(&e) || e.kind() == std::io::ErrorKind::InvalidFilename;
+        if resolving && stat(&utf8).is_err_and(no_utf8) {
             if let Some(bytes) = charset.encode(part)
                 && bytes.as_slice() != part.as_bytes()
             {
                 let legacy = cur.join(OsStr::from_bytes(&bytes));
-                if std::fs::symlink_metadata(&legacy).is_ok() {
+                if !stat(&legacy).is_err_and(|e| means_absent(&e)) {
                     cur = legacy;
                     continue;
                 }
@@ -130,9 +156,30 @@ pub fn local_path(base: &Path, relative: &str, charset: LegacyCharset) -> PathBu
     cur
 }
 
+/// A path as one word for a POSIX shell, for commands that a user copies.
+pub fn shell_quote(path: &str) -> String {
+    let safe = |c: char| c.is_ascii_alphanumeric() || "/._-+:,@%=".contains(c);
+    if !path.is_empty() && path.chars().all(safe) {
+        return path.to_string();
+    }
+    format!("'{}'", path.replace('\'', r"'\''"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_quote_quotes_all_but_safe_characters() {
+        for safe in ["/srv/a-b_c.d", "7"] {
+            assert_eq!(shell_quote(safe), safe);
+        }
+        for unsafe_path in ["", "/a b", "/a&b", "/a;b", "/a*", "~/a", "/a\\b", "/Tür"] {
+            assert_eq!(shell_quote(unsafe_path), format!("'{unsafe_path}'"));
+        }
+        assert_eq!(shell_quote("/it's"), r"'/it'\''s'");
+    }
+
     #[test]
     fn relative_path_decodes_latin1_name() {
         let base = Path::new("/srv/sync");
@@ -143,6 +190,41 @@ mod tests {
             relative_path(base, full, LegacyCharset::Latin1).unwrap(),
             "sub/TÜVSÜD.pdf"
         );
+    }
+
+    /// A path that cannot be checked is not absent: the caller must get the
+    /// form that gives the error, not one that reads as "not found".
+    #[test]
+    fn stat_error_does_not_hide_the_name_on_disk() {
+        use std::io::ErrorKind::{NotFound, PermissionDenied};
+        let base = Path::new("/s");
+        let utf8 = base.join("T\u{dc}V/f\u{fc}r");
+        let legacy = base
+            .join(OsStr::from_bytes(b"T\xdcV"))
+            .join(OsStr::from_bytes(b"f\xfcr"));
+        let resolve = |stat: &dyn Fn(&Path) -> std::io::Result<()>| {
+            local_path_with(base, "T\u{dc}V/f\u{fc}r", LegacyCharset::Latin1, stat)
+        };
+        let is_legacy = |p: &Path| p.file_name().is_some_and(|n| n.to_str().is_none());
+
+        assert_eq!(
+            resolve(&|p| Err(if is_legacy(p) {
+                PermissionDenied
+            } else {
+                NotFound
+            }
+            .into())),
+            legacy
+        );
+        assert_eq!(
+            resolve(&|p| if is_legacy(p) {
+                Ok(())
+            } else {
+                Err(PermissionDenied.into())
+            }),
+            utf8
+        );
+        assert_eq!(resolve(&|_| Err(NotFound.into())), utf8);
     }
 
     #[test]
@@ -189,6 +271,22 @@ mod tests {
 
         let p = local_path(dir.path(), "Müller/Grüße.txt", LegacyCharset::Latin1);
         assert_eq!(p, legacy_file);
+    }
+
+    /// 200 bytes in Latin-1 are 400 bytes in UTF-8, more than a name may have.
+    #[test]
+    fn local_path_finds_a_legacy_name_too_long_in_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join(OsStr::from_bytes(&[0xfc; 200]));
+        std::fs::write(&legacy, b"x").unwrap();
+        let key = "\u{fc}".repeat(200);
+        assert_eq!(local_path(dir.path(), &key, LegacyCharset::Latin1), legacy);
+
+        std::fs::remove_file(&legacy).unwrap();
+        assert_eq!(
+            local_path(dir.path(), &key, LegacyCharset::Latin1),
+            dir.path().join(&key)
+        );
     }
 
     #[test]

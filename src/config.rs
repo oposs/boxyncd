@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
+use crate::util::path::shell_quote;
 use crate::util::rules::{Rule, parse_rule_line};
 
 /// Built-in Box app credentials, injected at compile time via environment variables.
@@ -49,7 +50,7 @@ impl Config {
     /// config: with `-c <path>` when the config is not at the default place.
     pub fn cli_prefix(&self) -> String {
         match &self.config_path {
-            Some(p) => format!("boxyncd -c {}", p.display()),
+            Some(p) => format!("boxyncd -c {}", shell_quote(&p.to_string_lossy())),
             None => "boxyncd".to_string(),
         }
     }
@@ -122,6 +123,17 @@ impl Default for AuthConfig {
     }
 }
 
+/// Which way changes flow for a sync root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Direction {
+    /// Changes on either side are copied to the other.
+    #[default]
+    Both,
+    /// The local folder is the master: nothing on Box causes a local write,
+    /// and changes on Box are undone.
+    Upload,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct SyncRoot {
     pub local_path: PathBuf,
@@ -144,11 +156,33 @@ pub struct SyncRoot {
     pub rules: Option<Vec<String>>,
     /// Filter file below the sync root with further include/exclude rules.
     pub filter_file: Option<PathBuf>,
+    /// The `direction` key as written: "both" (default) or "upload". Kept as
+    /// text so that `validate` can name the root when it rejects a value.
+    /// Read it through `direction`.
+    #[serde(default, rename = "direction")]
+    pub direction_raw: Option<String>,
 }
 
 impl SyncRoot {
-    /// Reject a `filter_file` that is empty, absolute, leaves the sync root or does not end in a file name.
+    /// Reject contradictory or unknown settings: `direction`, `rules` and a
+    /// `filter_file` that is empty, absolute, leaves the sync root or does not
+    /// end in a file name.
     pub fn validate(&self) -> Result<()> {
+        if let Some(value) = &self.direction_raw
+            && !matches!(value.as_str(), "both" | "upload")
+        {
+            anyhow::bail!(
+                "sync root {}: direction must be \"both\" or \"upload\", not \"{value}\"",
+                self.local_path.display()
+            );
+        }
+        // An upload-only root never deletes local files, so it has nothing to trash.
+        if self.direction_raw.as_deref() == Some("upload") && self.remote_trash_path.is_some() {
+            anyhow::bail!(
+                "sync root {} sets remote_trash_path together with direction = \"upload\"; an upload-only root never removes local files",
+                self.local_path.display()
+            );
+        }
         if let Some(rules) = &self.rules {
             if self.include.is_some() || !self.exclude.is_empty() {
                 anyhow::bail!(
@@ -183,6 +217,19 @@ impl SyncRoot {
             }
         }
         Ok(())
+    }
+
+    /// The `direction` of this root. Assumes `validate` passed.
+    pub fn direction(&self) -> Direction {
+        match self.direction_raw.as_deref() {
+            Some("upload") => Direction::Upload,
+            _ => Direction::Both,
+        }
+    }
+
+    /// Whether the local folder is the master of this root.
+    pub fn is_upload_only(&self) -> bool {
+        self.direction() == Direction::Upload
     }
 
     /// Filter file path relative to the sync root, with forward slashes.
@@ -388,6 +435,70 @@ pub fn sync_root_paths(path: Option<&Path>) -> Result<Vec<PathBuf>> {
     Ok(roots.sync.into_iter().map(|r| r.local_path).collect())
 }
 
+/// Refuse an upload-only root whose `local_path` is the same as, contains or
+/// lies inside the one of a two-way root: the two-way root would write Box
+/// changes into the folder that must not get any. The same holds for the
+/// `remote_trash_path` of a two-way root: boxyncd moves files into it, and the
+/// cleanup removes every empty folder below it.
+fn check_local_overlaps(roots: &[SyncRoot]) -> Result<()> {
+    for upload in roots.iter().filter(|r| r.is_upload_only()) {
+        let upload_path = resolve_existing(&upload.local_path);
+        for both in roots.iter().filter(|r| !r.is_upload_only()) {
+            let both_path = resolve_existing(&both.local_path);
+            // Path::starts_with compares whole path components.
+            if upload_path.starts_with(&both_path) || both_path.starts_with(&upload_path) {
+                anyhow::bail!(
+                    "local_path {} of an upload-only root overlaps local_path {} of a root \
+                     that syncs both ways; Box changes would be written into the upload-only folder",
+                    upload.local_path.display(),
+                    both.local_path.display()
+                );
+            }
+            if let Some(trash) = both.resolved_remote_trash_path() {
+                let trash_path = resolve_existing(&trash);
+                if upload_path.starts_with(&trash_path) || trash_path.starts_with(&upload_path) {
+                    anyhow::bail!(
+                        "local_path {} of an upload-only root overlaps remote_trash_path {} of \
+                         root {}; boxyncd would move files into the upload-only folder or \
+                         remove empty folders from it",
+                        upload.local_path.display(),
+                        trash.display(),
+                        both.local_path.display()
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `path` with the symbolic links in its existing part resolved. In the rest,
+/// such as a folder that is not mounted yet, only `..` is resolved.
+///
+/// Two rounds: in `missing/../link/x` the first one stops at `missing` and
+/// gives `link/x`, where `link` exists and still has to be resolved.
+fn resolve_existing(path: &Path) -> PathBuf {
+    resolve_once(&resolve_once(path))
+}
+
+fn resolve_once(path: &Path) -> PathBuf {
+    path.ancestors()
+        .find_map(|existing| {
+            let rest = path.strip_prefix(existing).ok()?;
+            let mut resolved = std::fs::canonicalize(existing).ok()?;
+            for part in rest.components() {
+                match part {
+                    std::path::Component::ParentDir => {
+                        resolved.pop();
+                    }
+                    part => resolved.push(part),
+                }
+            }
+            Some(resolved)
+        })
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
 pub fn load_config(path: Option<&Path>) -> Result<Config> {
     let explicit_path = path.map(Path::to_path_buf);
     let path = match path {
@@ -430,6 +541,7 @@ pub fn load_config(path: Option<&Path>) -> Result<Config> {
     for root in &config.sync {
         root.validate()?;
     }
+    check_local_overlaps(&config.sync)?;
 
     Ok(config)
 }
@@ -443,6 +555,102 @@ mod tests {
     }
 
     use crate::util::rules::{Rule, RuleList};
+
+    /// Check roots given as `(local_path, direction)`.
+    fn overlap_check(roots: &[(&Path, &str)]) -> Result<()> {
+        let roots: Vec<SyncRoot> = roots
+            .iter()
+            .map(|(path, direction)| {
+                let mut r = root(&format!("direction='{direction}'"));
+                r.local_path = path.to_path_buf();
+                r
+            })
+            .collect();
+        check_local_overlaps(&roots)
+    }
+
+    #[test]
+    fn upload_only_folder_must_not_overlap_a_two_way_one() {
+        let share = Path::new("/no-such-dir/share");
+        let lib = Path::new("/no-such-dir/share/lib");
+        for (upload, both) in [
+            (share, share),
+            (share, lib),
+            (lib, share),
+            (share, Path::new("/no-such-dir/./share/")),
+        ] {
+            for roots in [
+                [(upload, "upload"), (both, "both")],
+                [(both, "both"), (upload, "upload")],
+            ] {
+                let err = overlap_check(&roots).unwrap_err().to_string();
+                for path in [upload, both] {
+                    assert!(err.contains(&path.display().to_string()), "{err}");
+                }
+            }
+        }
+        // Not the same folder, although the text starts the same.
+        let sibling = Path::new("/no-such-dir/share2");
+        overlap_check(&[(share, "upload"), (sibling, "both")]).unwrap();
+        // Harmless: neither root writes where the other must not.
+        overlap_check(&[(share, "upload"), (lib, "upload")]).unwrap();
+        overlap_check(&[(share, "both"), (lib, "both")]).unwrap();
+    }
+
+    #[test]
+    fn local_trash_must_not_overlap_an_upload_only_folder() {
+        let check = |trash: &str| {
+            let mut upload = root("direction='upload'");
+            upload.local_path = "/no-such-dir/share/up".into();
+            let mut both = root(&format!("remote_trash_path='{trash}'"));
+            both.local_path = "/no-such-dir/both".into();
+            check_local_overlaps(&[both, upload])
+        };
+        for trash in [
+            "/no-such-dir/share/up",
+            "/no-such-dir/share/up/.trash",
+            // The cleanup removes empty folders anywhere below the trash.
+            "/no-such-dir/share",
+            // Relative to local_path.
+            "../share/up/.trash",
+        ] {
+            let err = check(trash).unwrap_err().to_string();
+            assert!(err.contains("remote_trash_path"), "{err}");
+            assert!(err.contains(trash), "{err}");
+            assert!(err.contains("/no-such-dir/share/up"), "{err}");
+        }
+        for trash in [".trash", "/no-such-dir/share/up2", "../share/trash"] {
+            check(trash).unwrap();
+        }
+    }
+
+    #[test]
+    fn local_overlap_is_found_through_symbolic_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        let link = dir.path().join("link");
+        std::fs::create_dir_all(real.join("lib")).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        for below in ["lib", "not-there-yet", "../missing/../link/lib"] {
+            let err = overlap_check(&[(&link.join(below), "upload"), (&real, "both")]);
+            assert!(err.is_err(), "{below}");
+        }
+    }
+
+    #[test]
+    fn load_config_refuses_overlapping_local_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[auth]\nclient_id='a'\nclient_secret='b'\n\
+             [[sync]]\nlocal_path='/no-such-dir/s'\nbox_folder_id='1'\n\
+             [[sync]]\nlocal_path='/no-such-dir/s/l'\nbox_folder_id='2'\ndirection='upload'\n",
+        )
+        .unwrap();
+        let err = load_config(Some(&path)).unwrap_err().to_string();
+        assert!(err.contains("/no-such-dir/s/l"), "{err}");
+    }
 
     #[test]
     fn rules_key_parses_in_order() {
@@ -576,10 +784,53 @@ mod tests {
     }
 
     #[test]
+    fn direction_defaults_to_both() {
+        let r = root("");
+        assert!(r.validate().is_ok());
+        assert_eq!(r.direction(), Direction::Both);
+        assert!(!r.is_upload_only());
+    }
+
+    #[test]
+    fn direction_upload_parses() {
+        let r = root("direction='upload'");
+        assert!(r.validate().is_ok());
+        assert_eq!(r.direction(), Direction::Upload);
+        assert!(r.is_upload_only());
+    }
+
+    #[test]
+    fn direction_both_parses() {
+        let r = root("direction='both'");
+        assert!(r.validate().is_ok());
+        assert_eq!(r.direction(), Direction::Both);
+    }
+
+    #[test]
+    fn direction_unknown_value_is_error() {
+        let e = root("direction='down'").validate().unwrap_err().to_string();
+        for want in ["direction", "down", "/s"] {
+            assert!(e.contains(want), "{want}: {e}");
+        }
+    }
+
+    #[test]
+    fn upload_with_remote_trash_path_is_error() {
+        let r = root("direction='upload'\nremote_trash_path='.trash'");
+        let e = r.validate().unwrap_err().to_string();
+        for want in ["/s", "remote_trash_path"] {
+            assert!(e.contains(want), "{want}: {e}");
+        }
+        assert!(root("remote_trash_path='.trash'").validate().is_ok());
+    }
+
+    #[test]
     fn cli_prefix_names_explicit_config() {
         let mut cfg = auth_only_config();
         assert_eq!(cfg.cli_prefix(), "boxyncd");
         cfg.config_path = Some(PathBuf::from("/opt/boxyncd/config.toml"));
         assert_eq!(cfg.cli_prefix(), "boxyncd -c /opt/boxyncd/config.toml");
+        cfg.config_path = Some(PathBuf::from("/opt/box sync/config.toml"));
+        assert_eq!(cfg.cli_prefix(), "boxyncd -c '/opt/box sync/config.toml'");
     }
 }

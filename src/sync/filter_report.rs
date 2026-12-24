@@ -3,14 +3,17 @@
 //! Everything here is pure: the caller walks both trees and hands the
 //! entries in, and writes the returned text to disk.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
 
+use crate::config::Direction;
 use crate::sync::filter::{FilterRules, LineError, PathFilter, Rule};
-use crate::sync::reconciler::{LocalEntry, RemoteEntry};
+use crate::sync::reconciler::{
+    self, LocalEntry, RemoteEntry, RemoteKind, SkippedRemote, SyncAction, in_folder_of,
+};
 use crate::sync::state::SyncEntry;
 
 /// Most paths listed in a report.
@@ -47,6 +50,13 @@ pub struct ReportData {
     pub per_top: BTreeMap<String, Counts>,
     pub paths: Vec<String>,
     pub box_reachable: bool,
+    /// Upload-only roots: what a sync moves to the Box trash. A web link
+    /// counts as a file without size.
+    pub trash: Counts,
+    pub trash_by_top: BTreeMap<String, Counts>,
+    /// Upload-only roots: nothing in the local folder matches the rules, and
+    /// a root without content is not synced.
+    pub waits_for_content: bool,
 }
 
 fn top_folder(path: &str) -> String {
@@ -66,14 +76,27 @@ enum Kind {
     DeleteLocally,
 }
 
+/// Whether a file is the same on both sides as far as is known: by content,
+/// or by size when a hash is missing.
+fn looks_same(l: &LocalEntry, r: &RemoteEntry) -> bool {
+    match (&l.sha1, &r.sha1) {
+        (Some(a), Some(b)) => a == b,
+        _ => l.size == r.size,
+    }
+}
+
 /// Sort every file into what a sync would do with it. `local` and `remote`
 /// are already walked with `candidate`; `remote` is `None` when Box could
-/// not be reached.
+/// not be reached. `skipped` and `unreadable` come from the same walks;
+/// `skipped` only counts for an upload-only root.
 pub fn classify(
     local: &[LocalEntry],
     remote: Option<&[RemoteEntry]>,
     db: &[SyncEntry],
     candidate: &PathFilter,
+    direction: Direction,
+    skipped: &[SkippedRemote],
+    unreadable: &HashSet<String>,
 ) -> ReportData {
     let mut data = ReportData {
         box_reachable: remote.is_some(),
@@ -110,6 +133,16 @@ pub fn classify(
         return data;
     };
 
+    if direction == Direction::Upload {
+        count_uploads(&mut data, &locals, remote);
+        let own = |path: &str| candidate.is_control_file(path);
+        let mut actions = reconciler::trash_actions(skipped, true, own);
+        actions.extend(reconciler::reconcile(local, remote, db, direction));
+        let actions = reconciler::keep_unreadable(actions, unreadable, db);
+        count_trash(&mut data, &actions, remote, skipped);
+        return data;
+    }
+
     let remotes: BTreeMap<&str, &RemoteEntry> = remote
         .iter()
         .filter(|e| !e.is_dir)
@@ -137,11 +170,11 @@ pub fn classify(
                         }
                     }
                     None => {
-                        let same = match (&l.sha1, &r.sha1) {
-                            (Some(a), Some(b)) => a == b,
-                            _ => l.size == r.size,
-                        };
-                        if same { Kind::Identical } else { Kind::Differ }
+                        if looks_same(l, r) {
+                            Kind::Identical
+                        } else {
+                            Kind::Differ
+                        }
                     }
                 };
                 // A download is measured on the Box side.
@@ -154,6 +187,8 @@ pub fn classify(
             }
             (Some(l), None) if known.is_some() => (Kind::DeleteLocally, l.size),
             (Some(l), None) => (Kind::Upload, l.size),
+            // Not absent locally, so a sync does nothing with it.
+            (None, Some(_)) if reconciler::touches_unreadable(path, unreadable) => continue,
             (None, Some(r)) if known.is_some() => (Kind::DeleteOnBox, r.size),
             (None, Some(r)) => (Kind::Download, r.size),
             (None, None) => continue,
@@ -177,6 +212,74 @@ pub fn classify(
     data
 }
 
+/// Upload-only: every local file is synced, and sent unless Box has the same.
+fn count_uploads(
+    data: &mut ReportData,
+    locals: &BTreeMap<&str, &LocalEntry>,
+    remote: &[RemoteEntry],
+) {
+    let remotes: HashMap<&str, &RemoteEntry> = remote
+        .iter()
+        .filter(|e| !e.is_dir)
+        .map(|e| (e.relative_path.as_str(), e))
+        .collect();
+    for (path, l) in locals {
+        let bucket = if remotes.get(path).is_some_and(|r| looks_same(l, r)) {
+            &mut data.identical
+        } else {
+            &mut data.upload
+        };
+        bucket.add(l.size);
+        data.total.add(l.size);
+        data.per_top
+            .entry(top_folder(path))
+            .or_default()
+            .add(l.size);
+        data.paths.push((*path).to_string());
+    }
+}
+
+/// Upload-only: the files that `actions`, the ones of a sync pass, move to
+/// the Box trash. A trashed folder counts with every file below it.
+fn count_trash(
+    data: &mut ReportData,
+    actions: &[SyncAction],
+    remote: &[RemoteEntry],
+    skipped: &[SkippedRemote],
+) {
+    let mut deleted: HashSet<&str> = HashSet::new();
+    let mut trashed: HashSet<&str> = HashSet::new();
+    for action in actions {
+        match action {
+            SyncAction::DeleteRemote { relative_path, .. } => {
+                deleted.insert(relative_path);
+            }
+            SyncAction::TrashRemote { relative_path, .. } => {
+                trashed.insert(relative_path);
+            }
+            _ => {}
+        }
+    }
+    let synced = remote
+        .iter()
+        .filter(|e| !e.is_dir && deleted.contains(e.relative_path.as_str()))
+        .map(|e| (e.relative_path.as_str(), e.size));
+    let left_out = skipped
+        .iter()
+        .filter(|s| s.kind != RemoteKind::Folder)
+        .filter(|s| {
+            trashed.contains(s.relative_path.as_str()) || in_folder_of(&s.relative_path, &trashed)
+        })
+        .map(|s| (s.relative_path.as_str(), s.size));
+    for (path, size) in synced.chain(left_out) {
+        data.trash.add(size);
+        data.trash_by_top
+            .entry(top_folder(path))
+            .or_default()
+            .add(size);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReportStatus {
     Active,
@@ -186,6 +289,7 @@ pub enum ReportStatus {
 
 pub struct ReportInput<'a> {
     pub status: ReportStatus,
+    pub direction: Direction,
     pub generated_at: DateTime<Utc>,
     pub root: &'a Path,
     pub filter_rel: &'a str,
@@ -194,6 +298,8 @@ pub struct ReportInput<'a> {
     pub data_error: Option<&'a str>,
     pub rules: &'a FilterRules,
     pub errors: &'a [LineError],
+    /// The key that confirms these rules; `None` when the file has errors or,
+    /// for an upload-only root, when Box could not be reached.
     pub key: Option<&'a str>,
     /// The filter file already held a CNF line when this report was built.
     pub cnf_was_present: bool,
@@ -203,6 +309,8 @@ pub struct ReportInput<'a> {
     pub has_confirmed: bool,
     /// The filter file still carries the comments of boxyncd 0.10 or older.
     pub old_header: bool,
+    /// The comments in the filter file describe the other direction.
+    pub wrong_header: bool,
 }
 
 /// Binary units with one decimal, followed by the exact byte count.
@@ -232,6 +340,61 @@ fn counts_line(out: &mut String, label: &str, c: &Counts) {
         c.files,
         human_bytes(c.bytes)
     );
+}
+
+/// The amounts for an upload-only root.
+fn render_upload_amounts(out: &mut String, d: &ReportData) {
+    counts_line(out, "Files that will be synced", &d.total);
+    if d.box_reachable {
+        counts_line(out, "  already the same on both sides", &d.identical);
+        counts_line(out, "  will be uploaded to Box", &d.upload);
+    }
+    let _ = writeln!(
+        out,
+        "\nFiles on Box that are missing here or that the rules leave out:"
+    );
+    if d.box_reachable {
+        counts_line(out, "Will be moved to the Box trash", &d.trash);
+        for (top, c) in &d.trash_by_top {
+            counts_line(out, &format!("  {top}, to the Box trash"), c);
+        }
+    } else {
+        let _ = writeln!(
+            out,
+            "  They will be moved to the Box trash. How many is not known until Box can be reached."
+        );
+    }
+    let _ = writeln!(out, "  Files in this folder are never changed or deleted.");
+    if d.waits_for_content {
+        let _ = writeln!(
+            out,
+            "  No file or folder here matches these rules. As long as that is so, nothing is sent\n  \
+             to Box and nothing is moved to the Box trash."
+        );
+    }
+    let _ = writeln!(out, "\nNo longer synced with these rules:");
+    counts_line(out, "Stop syncing", &d.stops_syncing);
+    let _ = writeln!(
+        out,
+        "  (they stay here; their copies on Box are moved to the Box trash)"
+    );
+}
+
+/// The amounts for a two-way root.
+fn render_two_way_amounts(out: &mut String, d: &ReportData) {
+    counts_line(out, "Files that will be synced", &d.total);
+    if d.box_reachable {
+        counts_line(out, "  already the same on both sides", &d.identical);
+        counts_line(out, "  will be uploaded to Box", &d.upload);
+        counts_line(out, "  will be downloaded from Box", &d.download);
+        counts_line(out, "  differ on both sides (copy is kept)", &d.differ);
+        let _ = writeln!(out, "\nDeleted since the last sync:");
+        counts_line(out, "Will be deleted on Box", &d.delete_on_box);
+        counts_line(out, "Will be deleted on this computer", &d.delete_locally);
+    }
+    let _ = writeln!(out, "\nNo longer synced with these rules:");
+    counts_line(out, "Stop syncing", &d.stops_syncing);
+    let _ = writeln!(out, "  (they stay on Box and here; nothing is deleted)");
 }
 
 /// The report as plain text for a person, not a developer.
@@ -291,23 +454,10 @@ pub fn render(input: &ReportInput) -> String {
                     "Box could not be reached: the numbers show the local side only."
                 );
             }
-            counts_line(&mut out, "Files that will be synced", &d.total);
-            if d.box_reachable {
-                counts_line(&mut out, "  already the same on both sides", &d.identical);
-                counts_line(&mut out, "  will be uploaded to Box", &d.upload);
-                counts_line(&mut out, "  will be downloaded from Box", &d.download);
-                counts_line(&mut out, "  differ on both sides (copy is kept)", &d.differ);
-                let _ = writeln!(out, "\nDeleted since the last sync:");
-                counts_line(&mut out, "Will be deleted on Box", &d.delete_on_box);
-                counts_line(
-                    &mut out,
-                    "Will be deleted on this computer",
-                    &d.delete_locally,
-                );
+            match input.direction {
+                Direction::Both => render_two_way_amounts(&mut out, d),
+                Direction::Upload => render_upload_amounts(&mut out, d),
             }
-            let _ = writeln!(out, "\nNo longer synced with these rules:");
-            counts_line(&mut out, "Stop syncing", &d.stops_syncing);
-            let _ = writeln!(out, "  (they stay on Box and here; nothing is deleted)");
 
             // 3. Per top-level folder
             let _ = writeln!(out, "\nBY TOP-LEVEL FOLDER");
@@ -347,6 +497,23 @@ pub fn render(input: &ReportInput) -> String {
             "  The comments at the top of the filter file come from boxyncd 0.10 or older\n  \
              and say that the order of the lines does not matter. That is no longer true."
         );
+    }
+    if input.wrong_header {
+        let _ = match input.direction {
+            Direction::Upload => writeln!(
+                out,
+                "  The comments at the top of the filter file say that nothing is ever deleted\n  \
+                 because of it. That is no longer true for this folder:\n  \
+                 Box files that the rules leave out are moved to the Box trash.\n  \
+                 Files in this folder are never changed or deleted."
+            ),
+            Direction::Both => writeln!(
+                out,
+                "  The comments at the top of the filter file say that paths the rules leave out\n  \
+                 are moved to the Box trash. That is no longer true: this folder now\n  \
+                 syncs in both directions, and such paths are left alone on both sides."
+            ),
+        };
     }
     if input.rules.rules.is_empty() {
         let _ = writeln!(out, "  (no rules)");
@@ -395,7 +562,20 @@ pub fn render(input: &ReportInput) -> String {
                 "Nothing to do. To change the rules, edit the INC and EXC lines and save; a new report with a new key follows."
             );
         }
-        (ReportStatus::Errors, _) | (_, None) => {
+        // Only an upload-only root: its key waits for the Box side.
+        (ReportStatus::NotActive, None) => {
+            let _ = writeln!(
+                out,
+                "There is no key yet, because Box could not be reached and this report cannot show what would be moved to the Box trash. A new report with the key follows once Box can be reached."
+            );
+            if input.cnf_was_present {
+                let _ = writeln!(
+                    out,
+                    "The CNF line that is in the file now will not count. Delete the CNF line, save, wait for the report with the key, then add its CNF line."
+                );
+            }
+        }
+        (ReportStatus::Errors, _) => {
             let _ = writeln!(
                 out,
                 "Fix the errors above and save the file. A new report follows; it carries the key."
@@ -426,6 +606,12 @@ pub fn render(input: &ReportInput) -> String {
                 out,
                 "The key only works for these exact INC and EXC lines. Change them and you need a new key."
             );
+            if input.direction == Direction::Upload {
+                let _ = writeln!(
+                    out,
+                    "You also need a new key when the Box folder or the rules for this folder change in the configuration of boxyncd."
+                );
+            }
         }
     }
     out
@@ -436,6 +622,7 @@ mod tests {
     use super::*;
     use crate::config::SyncRoot;
     use crate::sync::filter::Side;
+    use crate::sync::reconciler::{ALERT_FILENAME, RemoteKind};
 
     fn filter(exclude: &[&str]) -> PathFilter {
         let mut r: SyncRoot = toml::from_str("local_path='/s'\nbox_folder_id='1'").unwrap();
@@ -450,6 +637,7 @@ mod tests {
             sha1: sha.map(Into::into),
             size,
             modified_at: String::new(),
+            seen: None,
         }
     }
 
@@ -494,6 +682,170 @@ mod tests {
         Counts { files, bytes }
     }
 
+    fn classify_both(
+        local: &[LocalEntry],
+        remote: Option<&[RemoteEntry]>,
+        db: &[SyncEntry],
+        candidate: &PathFilter,
+    ) -> ReportData {
+        classify(
+            local,
+            remote,
+            db,
+            candidate,
+            Direction::Both,
+            &[],
+            &HashSet::new(),
+        )
+    }
+
+    fn classify_upload_only(
+        local: &[LocalEntry],
+        remote: &[RemoteEntry],
+        db: &[SyncEntry],
+        skipped: &[SkippedRemote],
+        unreadable: &[&str],
+    ) -> ReportData {
+        classify(
+            local,
+            Some(remote),
+            db,
+            &filter(&[]),
+            Direction::Upload,
+            skipped,
+            &unreadable.iter().map(|s| s.to_string()).collect(),
+        )
+    }
+
+    fn skipped(path: &str, kind: RemoteKind, size: u64, outside_rules: bool) -> SkippedRemote {
+        SkippedRemote {
+            relative_path: path.into(),
+            box_id: format!("id-{path}"),
+            kind,
+            size,
+            outside_rules,
+        }
+    }
+
+    #[test]
+    fn classify_upload_has_no_download_or_local_delete() {
+        let local = [
+            l("changed.txt", Some("a"), 1),
+            l("gone-box.txt", Some("g"), 2),
+            l("same.txt", Some("s"), 4),
+        ];
+        let remote = [
+            r("changed.txt", Some("other"), 10),
+            r("Docs/new-on-box.txt", Some("n"), 20),
+            r("same.txt", Some("s"), 4),
+        ];
+        let db = [
+            d("changed.txt", Some("a"), Some("a"), 1),
+            d("gone-box.txt", Some("g"), Some("g"), 2),
+        ];
+        let data = classify_upload_only(&local, &remote, &db, &[], &[]);
+        assert_eq!(data.download, c(0, 0));
+        assert_eq!(data.delete_locally, c(0, 0));
+        assert_eq!(data.delete_on_box, c(0, 0));
+        assert_eq!(data.differ, c(0, 0));
+        assert_eq!(data.identical, c(1, 4));
+        assert_eq!(data.upload, c(2, 3));
+        assert_eq!(data.total, c(3, 7));
+        assert_eq!(data.trash, c(1, 20));
+        assert_eq!(data.trash_by_top["Docs"], c(1, 20));
+        assert_eq!(data.paths, ["changed.txt", "gone-box.txt", "same.txt"]);
+    }
+
+    #[test]
+    fn classify_upload_counts_a_locally_deleted_file_as_trash() {
+        let remote = [r("a.txt", Some("a"), 5)];
+        let db = [d("a.txt", Some("a"), Some("a"), 5)];
+        let data = classify_upload_only(&[], &remote, &db, &[], &[]);
+        assert_eq!(data.trash, c(1, 5));
+        assert_eq!(data.delete_on_box, c(0, 0));
+    }
+
+    #[test]
+    fn classify_upload_counts_skipped_items_once() {
+        let list = [
+            skipped("Old", RemoteKind::Folder, 999, true),
+            skipped("Old/a.txt", RemoteKind::File, 1, true),
+            skipped("Old/sub", RemoteKind::Folder, 999, true),
+            skipped("Old/sub/b.txt", RemoteKind::File, 2, true),
+            skipped("Old/sub/link", RemoteKind::WebLink, 0, true),
+            skipped("Older.txt", RemoteKind::File, 4, true),
+            skipped("Docs/link", RemoteKind::WebLink, 0, false),
+        ];
+        let data = classify_upload_only(&[], &[], &[], &list, &[]);
+        assert_eq!(data.trash, c(5, 7));
+        assert_eq!(data.trash_by_top["Old"], c(3, 3));
+        assert_eq!(data.trash_by_top[TOP_LEVEL], c(1, 4));
+        assert_eq!(data.trash_by_top["Docs"], c(1, 0));
+        assert_eq!(data.total, c(0, 0));
+    }
+
+    #[test]
+    fn classify_upload_leaves_own_files_out() {
+        let mut root: SyncRoot =
+            toml::from_str("local_path='/s'\nbox_folder_id='1'\nfilter_file='filter.txt'").unwrap();
+        root.direction_raw = Some("upload".into());
+        let list = [
+            skipped(ALERT_FILENAME, RemoteKind::File, 1, true),
+            skipped("filter.txt", RemoteKind::File, 2, true),
+            skipped("filter-report.txt", RemoteKind::File, 4, true),
+            // Goes with its folder.
+            skipped("Old", RemoteKind::Folder, 0, true),
+            skipped(&format!("Old/{ALERT_FILENAME}"), RemoteKind::File, 8, true),
+        ];
+        let data = classify(
+            &[],
+            Some(&[]),
+            &[],
+            &PathFilter::new(&root, Side::Local),
+            Direction::Upload,
+            &list,
+            &HashSet::new(),
+        );
+        assert_eq!(data.trash, c(1, 8));
+    }
+
+    #[test]
+    fn classify_upload_type_mismatch_trashes_the_box_file() {
+        // A local folder where Box has a file, and the other way round.
+        let mut dir = l("x", None, 0);
+        dir.is_dir = true;
+        let local = [dir, l("x/a.txt", Some("a"), 1), l("y", Some("y"), 2)];
+        let mut box_dir = r("y", None, 0);
+        box_dir.is_dir = true;
+        let remote = [r("x", Some("x"), 10), box_dir, r("y/b.txt", Some("b"), 20)];
+        let data = classify_upload_only(&local, &remote, &[], &[], &[]);
+        assert_eq!(data.trash, c(2, 30));
+        assert_eq!(data.upload, c(2, 3));
+    }
+
+    #[test]
+    fn classify_upload_keeps_the_box_copy_of_an_unreadable_file() {
+        let remote = [r("a.txt", Some("a"), 5), r("b.txt", Some("b"), 6)];
+        let data = classify_upload_only(&[], &remote, &[], &[], &["a.txt"]);
+        assert_eq!(data.trash, c(1, 6));
+    }
+
+    #[test]
+    fn classify_two_way_leaves_out_an_unreadable_path() {
+        let remote = [r("d/a.txt", Some("a"), 5), r("b.txt", Some("b"), 6)];
+        let data = classify(
+            &[],
+            Some(&remote),
+            &[],
+            &filter(&[]),
+            Direction::Both,
+            &[],
+            &["d".to_string()].into(),
+        );
+        assert_eq!(data.download, c(1, 6));
+        assert_eq!(data.paths, ["b.txt"]);
+    }
+
     #[test]
     fn classify_splits_by_action() {
         let local = vec![
@@ -531,7 +883,7 @@ mod tests {
             d("gone-local.txt", Some("h"), Some("h"), 512),
             d("in-sync-both-changed.txt", Some("o"), Some("o"), 7),
         ];
-        let data = classify(&local, Some(&remote), &db, &filter(&[]));
+        let data = classify_both(&local, Some(&remote), &db, &filter(&[]));
         assert!(data.box_reachable);
         // same, nodb-same, nosha-same, in-sync-both-changed
         assert_eq!(data.identical, c(4, 1 + 64 + 5 + 7));
@@ -554,7 +906,7 @@ mod tests {
     #[test]
     fn classify_without_box_counts_local_only() {
         let local = vec![l("A/x", Some("a"), 3), l("y", Some("b"), 4)];
-        let data = classify(&local, None, &[], &filter(&[]));
+        let data = classify_both(&local, None, &[], &filter(&[]));
         assert!(!data.box_reachable);
         assert_eq!(data.total, c(2, 7));
         assert_eq!(data.upload, c(0, 0));
@@ -570,7 +922,7 @@ mod tests {
             d("drop.tmp", Some("b"), Some("b"), 20),
             d("also.tmp", Some("c"), Some("c"), 30),
         ];
-        let data = classify(&[], Some(&[]), &db, &filter(&["*.tmp"]));
+        let data = classify_both(&[], Some(&[]), &db, &filter(&["*.tmp"]));
         assert_eq!(data.stops_syncing, c(2, 50));
     }
 
@@ -583,6 +935,7 @@ mod tests {
     ) -> ReportInput<'a> {
         ReportInput {
             status,
+            direction: Direction::Both,
             generated_at: DateTime::from_timestamp(0, 0).unwrap(),
             root: Path::new("/s"),
             filter_rel: "filter.txt",
@@ -595,6 +948,7 @@ mod tests {
             stale: false,
             has_confirmed: true,
             old_header: false,
+            wrong_header: false,
         }
     }
 
@@ -622,6 +976,35 @@ mod tests {
         input.old_header = true;
         let text = render(&input);
         assert!(text.contains("0.10 or older"), "{text}");
+    }
+
+    #[test]
+    fn render_notes_header_of_the_other_direction() {
+        let rules = FilterRules::default();
+        let data = some_data();
+        let mut input = sample(
+            ReportStatus::NotActive,
+            Some(&data),
+            &rules,
+            &[],
+            Some("k1"),
+        );
+        assert!(!render(&input).contains("comments at the top"));
+        input.wrong_header = true;
+        let two_way = render(&input);
+        assert!(two_way.contains("syncs in both directions"), "{two_way}");
+        input.direction = Direction::Upload;
+        let upload = render(&input);
+        for part in [
+            "say that nothing is ever deleted",
+            "no longer true for this folder",
+            "Box files that the rules leave out are moved to the Box trash",
+            "Files in this folder are never",
+        ] {
+            assert!(upload.contains(part), "{part}: {upload}");
+        }
+        input.wrong_header = false;
+        assert!(!render(&input).contains("comments at the top"));
     }
 
     #[test]
@@ -781,6 +1164,125 @@ mod tests {
         assert!(text.starts_with("STATUS: ERRORS\n"));
         assert!(text.contains("line 3: unknown keyword"));
         assert!(!text.contains("CNF "));
+    }
+
+    #[test]
+    fn render_two_way_amounts_text() {
+        let rules = FilterRules::default();
+        let mut data = some_data();
+        data.total = c(4, 10);
+        data.identical = c(1, 1);
+        data.upload = c(1, 2);
+        data.download = c(1, 3);
+        data.differ = c(1, 4);
+        data.delete_on_box = c(1, 5);
+        data.delete_locally = c(1, 6);
+        data.stops_syncing = c(1, 7);
+        // Never shown for a two-way root.
+        data.trash = c(9, 9);
+        data.waits_for_content = true;
+        let text = render(&sample(
+            ReportStatus::Active,
+            Some(&data),
+            &rules,
+            &[],
+            None,
+        ));
+        let expected = "
+AMOUNT OF DATA (for the rules in the file)
+  Files that will be synced                       4 files   10 B (10 bytes)
+    already the same on both sides                1 file    1 B (1 bytes)
+    will be uploaded to Box                       1 file    2 B (2 bytes)
+    will be downloaded from Box                   1 file    3 B (3 bytes)
+    differ on both sides (copy is kept)           1 file    4 B (4 bytes)
+
+Deleted since the last sync:
+  Will be deleted on Box                          1 file    5 B (5 bytes)
+  Will be deleted on this computer                1 file    6 B (6 bytes)
+
+No longer synced with these rules:
+  Stop syncing                                    1 file    7 B (7 bytes)
+  (they stay on Box and here; nothing is deleted)
+
+BY TOP-LEVEL FOLDER
+";
+        assert!(text.contains(expected), "{text}");
+        assert!(!text.contains("trash"), "{text}");
+    }
+
+    #[test]
+    fn render_upload_trash_counts() {
+        let rules = FilterRules::default();
+        let mut data = some_data();
+        data.trash = c(3, 2048 + 5);
+        data.trash_by_top.insert("Docs".into(), c(2, 2048));
+        data.trash_by_top.insert(TOP_LEVEL.into(), c(1, 5));
+        let mut input = sample(
+            ReportStatus::NotActive,
+            Some(&data),
+            &rules,
+            &[],
+            Some("k1"),
+        );
+        input.direction = Direction::Upload;
+        let text = render(&input);
+        let line = |start: &str| {
+            text.lines()
+                .find(|l| l.trim_start().starts_with(start) && l.contains("Box trash"))
+                .unwrap_or_else(|| panic!("no line {start}: {text}"))
+        };
+        assert!(line("Will be moved").contains("3 files   2.0 KiB (2053 bytes)"));
+        assert!(line("Docs").contains("2 files   2.0 KiB (2048 bytes)"));
+        assert!(line(TOP_LEVEL).contains("1 file    5 B (5 bytes)"));
+        assert!(text.contains("CNF k1"), "{text}");
+        assert!(
+            text.contains("Files in this folder are never changed or deleted."),
+            "{text}"
+        );
+        for wrong in [
+            "nothing is deleted",
+            "downloaded",
+            "on this computer",
+            "copy is kept",
+        ] {
+            assert!(!text.contains(wrong), "{wrong}: {text}");
+        }
+    }
+
+    #[test]
+    fn render_upload_without_box_has_no_key() {
+        let rules = FilterRules::default();
+        let data = ReportData::default();
+        let mut input = sample(ReportStatus::NotActive, Some(&data), &rules, &[], None);
+        input.direction = Direction::Upload;
+        let text = render(&input);
+        assert!(text.contains("Box could not be reached"), "{text}");
+        assert!(text.contains("There is no key yet"), "{text}");
+        assert!(!text.contains("CNF"), "{text}");
+        assert!(!text.contains("Fix the errors"), "{text}");
+        // A line already in the file will not count: say what to do.
+        input.cnf_was_present = true;
+        let text = render(&input);
+        assert!(text.contains("Delete the CNF line"), "{text}");
+    }
+
+    #[test]
+    fn render_upload_says_when_nothing_here_matches() {
+        let rules = FilterRules::default();
+        let mut data = some_data();
+        let hint = "nothing is moved to the Box trash";
+        for waits in [false, true] {
+            data.waits_for_content = waits;
+            let mut input = sample(
+                ReportStatus::NotActive,
+                Some(&data),
+                &rules,
+                &[],
+                Some("k1"),
+            );
+            input.direction = Direction::Upload;
+            assert_eq!(render(&input).contains(hint), waits);
+        }
     }
 
     #[test]

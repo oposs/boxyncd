@@ -11,6 +11,14 @@ impl BoxClient {
     /// List all items in a folder, handling pagination automatically.
     /// Returns all files and subfolders (not recursive — one level only).
     pub async fn list_folder_items(&self, folder_id: &str) -> Result<Vec<BoxItem>> {
+        #[cfg(test)]
+        if let Some(folders) = self.test_folders.lock().unwrap().as_ref() {
+            return folders
+                .get(folder_id)
+                .cloned()
+                .with_context(|| format!("no test folder {folder_id}"));
+        }
+
         let mut all_items = Vec::new();
         let mut marker: Option<String> = None;
         let limit = "1000";
@@ -50,6 +58,23 @@ impl BoxClient {
 
     /// Create a new folder.
     pub async fn create_folder(&self, name: &str, parent_id: &str) -> Result<BoxFolder> {
+        #[cfg(test)]
+        if self
+            .test_refused_folders
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|n| n == name)
+        {
+            anyhow::bail!("test: Box refuses the folder {name}");
+        }
+        #[cfg(test)]
+        if self.test_write(format!("create folder {name} in {parent_id}")) {
+            return Ok(serde_json::from_value(
+                serde_json::json!({"id": format!("new-{name}"), "name": name}),
+            )?);
+        }
+
         let body = CreateFolderRequest {
             name: name.to_string(),
             parent: ParentRef {
@@ -75,9 +100,27 @@ impl BoxClient {
 
     /// GET /folders/{id}?fields=id,name — returns folder metadata.
     pub async fn get_folder_info(&self, folder_id: &str) -> Result<BoxFolder> {
+        #[cfg(test)]
+        if let Some(infos) = self.test_folder_info.lock().unwrap().as_ref() {
+            if let Some(during) = self.test_during.lock().unwrap().as_mut() {
+                during(&format!("folder {folder_id}"));
+            }
+            self.test_reads
+                .lock()
+                .unwrap()
+                .push(format!("folder {folder_id}"));
+            return infos
+                .get(folder_id)
+                .cloned()
+                .with_context(|| format!("no test folder info {folder_id}"));
+        }
+
         let resp = self
             .api_request(Method::GET, &format!("/folders/{folder_id}"))
-            .query(&[("fields", "id,name,type,etag,parent,item_status")])
+            .query(&[(
+                "fields",
+                "id,name,type,etag,parent,item_status,path_collection",
+            )])
             .send()
             .await
             .with_context(|| format!("Failed to get folder info for {folder_id}"))?;
@@ -88,24 +131,38 @@ impl BoxClient {
     }
 
     /// Delete an empty folder. Box refuses a folder that still holds items
-    /// (error code `folder_not_empty`); boxyncd never deletes a folder
-    /// together with its content.
+    /// (error code `folder_not_empty`), so a two-way root never deletes a
+    /// folder together with its content. Only the folders an upload-only root
+    /// skips go with their content, see [`Self::delete_folder_recursive`].
     ///
     /// Sent without `If-Match`: a folder's etag changes whenever its children
     /// change, so a stored one is stale as soon as the children are deleted.
     pub async fn delete_folder(&self, folder_id: &str) -> Result<()> {
+        #[cfg(test)]
+        if self.test_write(format!("delete folder {folder_id}")) {
+            return Ok(());
+        }
+
         let resp = self
             .api_request(Method::DELETE, &format!("/folders/{folder_id}"))
             .send()
             .await
             .with_context(|| format!("Failed to delete folder {folder_id}"))?;
 
-        let status = resp.status();
-        let body = if status.is_success() {
-            String::new()
-        } else {
-            resp.text().await.unwrap_or_default()
-        };
-        super::client::delete_outcome(status, &body, &format!("Folder {folder_id} was modified"))
+        super::client::delete_response(resp, &format!("Folder {folder_id} was modified")).await
+    }
+
+    /// Delete a folder together with everything in it. Only for upload-only
+    /// roots, where the local folder is the master and changes on Box are
+    /// undone. Two-way roots use [`Self::delete_folder`].
+    pub async fn delete_folder_recursive(&self, folder_id: &str) -> Result<()> {
+        let resp = self
+            .api_request(Method::DELETE, &format!("/folders/{folder_id}"))
+            .query(&[("recursive", "true")])
+            .send()
+            .await
+            .with_context(|| format!("Failed to delete folder {folder_id} with its content"))?;
+
+        super::client::delete_response(resp, &format!("Folder {folder_id} was modified")).await
     }
 }
