@@ -359,8 +359,9 @@ pub fn reconcile(
     // Re-uploads of files deleted on Box run after the deletes: when their
     // folder was deleted on Box too, its delete drops the folder's DB entry
     // first, so the upload creates the folder anew instead of targeting the
-    // deleted one. A new file in such a folder waits for the same reason.
-    let mut reuploads: Vec<SyncAction> = Vec::new();
+    // deleted one. A new file or folder in such a folder waits for the same
+    // reason. Path order keeps a folder before its content.
+    let mut after_deletes: Vec<SyncAction> = Vec::new();
     // Paths deleted on Box (their DeleteLocal is queued). Parents sort
     // before their children, so a folder is in here before its files.
     let mut deleted_on_box: HashSet<&str> = HashSet::new();
@@ -391,10 +392,11 @@ pub fn reconcile(
                 }
                 deletes.push((path, a));
             }
-            Some(a @ SyncAction::Upload { .. })
-                if db.is_some() || in_folder_of(path, &deleted_on_box) =>
+            Some(a @ SyncAction::Upload { .. }) if db.is_some() => after_deletes.push(a),
+            Some(a @ (SyncAction::Upload { .. } | SyncAction::CreateRemoteDir { .. }))
+                if in_folder_of(path, &deleted_on_box) =>
             {
-                reuploads.push(a)
+                after_deletes.push(a)
             }
             Some(a) => actions.push(a),
             None => {}
@@ -404,7 +406,7 @@ pub fn reconcile(
     // Stable sort: equal depths keep their path order.
     deletes.sort_by_key(|(path, _)| std::cmp::Reverse(path.matches('/').count()));
     actions.extend(deletes.into_iter().map(|(_, a)| a));
-    actions.extend(reuploads);
+    actions.extend(after_deletes);
     actions
 }
 

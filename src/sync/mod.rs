@@ -992,7 +992,23 @@ impl SyncEngine {
             .is_upload_only()
             .then(CreatedFolders::new);
 
+        // Folders this pass had to delete locally that still have their row, so
+        // that failed. The row holds the ID of a Box folder that is no longer
+        // in the root: what is sent there would leave the root, and the next
+        // pass would delete it locally. New items below run after the deletes.
+        let mut kept: HashSet<&str> = HashSet::new();
         for action in actions {
+            if let SyncAction::Upload { relative_path, .. }
+            | SyncAction::CreateRemoteDir { relative_path, .. } = action
+                && reconciler::in_folder_of(relative_path, &kept)
+            {
+                tracing::warn!(
+                    path = %relative_path,
+                    "not sent to Box yet: its folder is gone from its place there, \
+                     and something in the folder could not be deleted locally"
+                );
+                continue;
+            }
             let _permit = self.semaphore.acquire().await?;
 
             match self
@@ -1020,6 +1036,13 @@ impl SyncEngine {
                         let _ = state::set_error(&self.pool, entry.id, &format!("{e:#}")).await;
                     }
                 }
+            }
+            if let SyncAction::DeleteLocal { relative_path } = action
+                && state::get_by_path(&self.pool, root_index, relative_path)
+                    .await?
+                    .is_some()
+            {
+                kept.insert(relative_path);
             }
         }
 
@@ -5740,6 +5763,66 @@ mod guard_tests {
         assert!(d.join("new.txt").is_file() && d.join("sub/new.txt").is_file());
     }
 
+    /// The same when all can be read, but a file in "d/sub" cannot be deleted
+    /// locally: that shows only while the pass runs.
+    #[tokio::test]
+    async fn new_files_wait_after_a_failed_local_delete() {
+        use std::os::unix::fs::PermissionsExt;
+        let set_mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let f = MovedFixture::new(false, "123").await;
+        f.delete_locally("keep.txt");
+        let d = f.root.path().join("d");
+        let sub = d.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("t2.txt"), b"t").unwrap();
+        let mut folder = folder_entry("d/sub");
+        folder.box_id = Some("fs".into());
+        let mut t2 = entry("d/sub/t2.txt");
+        t2.box_id = Some("f2".into());
+        t2.local_sha1 = Some(
+            crate::util::hash::compute_sha1(&sub.join("t2.txt"))
+                .await
+                .unwrap(),
+        );
+        for row in [folder, t2] {
+            state::upsert(&f.engine.pool, &row).await.unwrap();
+        }
+        std::fs::create_dir_all(d.join("n/m")).unwrap();
+        for new in ["new.txt", "n/new.txt"] {
+            std::fs::write(d.join(new), b"new").unwrap();
+        }
+        set_mode(&sub, 0o555);
+        if std::fs::write(sub.join("probe"), b"").is_ok() {
+            return; // running as root
+        }
+        f.place("fd", OUTSIDE);
+        for pass in 1..=2 {
+            f.full_pass(&[("123", vec![])]).await;
+            assert_eq!(f.writes(), Vec::<String>::new(), "pass {pass}");
+            assert_eq!(f.tracked().await, ["d", "d/sub", "d/sub/t2.txt"]);
+            for kept in ["new.txt", "n/new.txt", "sub/t2.txt"] {
+                assert!(d.join(kept).is_file(), "{kept}, pass {pass}");
+            }
+        }
+
+        set_mode(&sub, 0o755);
+        f.full_pass(&[("123", vec![])]).await;
+        assert_eq!(
+            f.writes(),
+            [
+                "create folder d in 123",
+                "create folder n in new-d",
+                "upload new.txt to new-d",
+                "create folder m in new-n",
+                "upload new.txt to new-n",
+            ]
+        );
+        assert!(!sub.exists());
+        assert!(d.join("new.txt").is_file() && d.join("n/new.txt").is_file());
+    }
+
     /// The same folder with a change reported by the local watcher. The full
     /// pass handles it, whatever the moved folder holds under that name.
     #[tokio::test]
@@ -7506,6 +7589,23 @@ mod guard_tests {
         state::upsert(&e.f.engine.pool, &row).await.unwrap();
         assert!(!e.is_echo().await);
         assert_eq!(e.pass().await, ["upload version ft"]);
+    }
+
+    /// "d" was moved out on Box and holds a new, empty folder: that goes into a
+    /// new "d", not into the moved one.
+    #[tokio::test]
+    async fn new_folder_stays_out_of_a_folder_moved_out_of_the_root() {
+        let f = MovedFixture::new(false, "123").await;
+        f.delete_locally("keep.txt");
+        std::fs::create_dir(f.root.path().join("d/empty")).unwrap();
+        f.place("fd", OUTSIDE);
+        f.full_pass(&[("123", vec![])]).await;
+        assert_eq!(
+            f.writes(),
+            ["create folder d in 123", "create folder empty in new-d"]
+        );
+        assert!(!f.root.path().join("d/t.txt").exists());
+        assert_eq!(f.tracked().await, ["d", "d/empty"]);
     }
 
     /// The place check compares the names of Box with the tracked path.
