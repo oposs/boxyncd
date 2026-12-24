@@ -699,8 +699,11 @@ fn reconcile_three_way(
 
     match (local_changed, remote_changed) {
         // The user took the Box version of a conflict: the conflict is over.
+        // An upload that failed before turned its status into "error".
         (false, false)
-            if db.sync_status == "conflict" && !local.is_dir && local.sha1 == remote.sha1 =>
+            if matches!(db.sync_status.as_str(), "conflict" | "error")
+                && !local.is_dir
+                && local.sha1 == remote.sha1 =>
         {
             Some(SyncAction::RecordSynced {
                 relative_path: path.to_string(),

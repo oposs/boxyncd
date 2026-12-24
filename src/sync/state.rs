@@ -90,25 +90,32 @@ pub async fn get_below(
 /// conflict.
 pub(crate) const CONFLICT_COPIES_MIGRATION: i64 = 20261224000000;
 
-/// The names of conflict copies, whose rows that migration drops, as an SQL GLOB.
-const CONFLICT_COPY_GLOB: &str = "* (Conflicted Copy [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] \
-                                  [0-9][0-9]-[0-9][0-9]-[0-9][0-9])*";
+const CONFLICT_COPIES_SQL: &str =
+    include_str!("../../migrations/20261224000000_forget_conflict_copies.sql");
 
-/// The IDs of the rows that [`CONFLICT_COPIES_MIGRATION`] will drop or reset;
-/// none once it ran. A pass plans the same without these rows.
-pub async fn conflict_rows_to_migrate(pool: &SqlitePool) -> Result<Vec<i64>> {
-    sqlx::query_scalar(
-        "SELECT id FROM sync_entries
-         WHERE entry_type = 'file' AND trashed_at IS NULL
-         AND (substr(relative_path, length(rtrim(relative_path, replace(relative_path, '/', ''))) + 1) GLOB ?
-              OR (sync_status IN ('conflict', 'error') AND local_sha1 IS NOT remote_sha1))
-         AND NOT EXISTS (SELECT 1 FROM _sqlx_migrations WHERE version = ?)",
-    )
-    .bind(CONFLICT_COPY_GLOB)
-    .bind(CONFLICT_COPIES_MIGRATION)
-    .fetch_all(pool)
-    .await
-    .context("Failed to look for rows of older conflicts")
+/// Like [`get_all_for_root`], as [`CONFLICT_COPIES_MIGRATION`] leaves the rows,
+/// for a database that is opened read-only and may not be migrated yet. The
+/// migration then runs on a copy in memory, whose rows have IDs of their own.
+pub async fn get_all_migrated(pool: &SqlitePool, root_index: i64) -> Result<Vec<SyncEntry>> {
+    let entries = get_all_for_root(pool, root_index).await?;
+    let migrated: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version = ?)")
+            .bind(CONFLICT_COPIES_MIGRATION)
+            .fetch_one(pool)
+            .await
+            .context("Failed to look for the migration of older conflicts")?;
+    if migrated {
+        return Ok(entries);
+    }
+    let copy = crate::db::memory_db().await?;
+    for entry in &entries {
+        upsert(&copy, entry).await?;
+    }
+    sqlx::raw_sql(CONFLICT_COPIES_SQL)
+        .execute(&copy)
+        .await
+        .context("Failed to migrate a copy of the sync entries")?;
+    get_all_for_root(&copy, root_index).await
 }
 
 /// How many sync entries a root has (what `get_all_for_root` would return).

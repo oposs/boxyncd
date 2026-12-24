@@ -285,10 +285,7 @@ impl SyncEngine {
                         trashes_outside_rules(root),
                     )
                     .await?;
-                let mut db_entries = state::get_all_for_root(&self.pool, root_index).await?;
-                // A dry-run opens the database without migrating it.
-                let stale = state::conflict_rows_to_migrate(&self.pool).await?;
-                db_entries.retain(|e| !stale.contains(&e.id));
+                let db_entries = state::get_all_migrated(&self.pool, root_index).await?;
                 let plan = self
                     .plan_root(
                         root_index,
@@ -8694,18 +8691,29 @@ mod guard_tests {
     /// copy: both sides are equal, and the conflict is over.
     #[tokio::test]
     async fn conflict_resolved_with_the_box_version_is_synced() {
-        for event in [false, true] {
+        for (event, failed) in [(false, false), (true, false), (false, true), (true, true)] {
             let c = ConflictFixture::new().await;
             c.pass(None).await;
             let copy = c.copy();
-            assert_eq!(c.row().await.sync_status, "conflict");
+            let row = c.row().await;
+            assert_eq!(row.sync_status, "conflict");
+            if failed {
+                // The upload of the local version failed before.
+                let pool = &c.f.engine.pool;
+                state::set_error(pool, row.id, "etag mismatch")
+                    .await
+                    .unwrap();
+                assert_eq!(c.planned().await.len(), 2, "still to be sent");
+            }
             std::fs::rename(c.dir.join(copy), c.dir.join("t.txt")).unwrap();
             if event {
                 c.f.local_change("d/t.txt").await;
             } else {
                 assert_eq!(c.pass(None).await, Vec::<String>::new());
             }
-            assert_eq!(c.row().await.sync_status, "synced", "event {event}");
+            let row = c.row().await;
+            assert_eq!(row.sync_status, "synced", "event {event}, failed {failed}");
+            assert_eq!(row.last_error, None);
             assert_eq!(c.planned().await, []);
             assert_eq!(c.contents(), ["from box"]);
         }
@@ -8763,6 +8771,71 @@ mod guard_tests {
                     .await
                     .contains(&"upload version ft".to_string())
             );
+        }
+    }
+
+    /// A dry-run before the migration lists what the first pass does, also
+    /// where the row of an old conflict protects something: in an unmounted
+    /// root, and for a link in the place of the file.
+    #[tokio::test]
+    async fn dry_run_before_the_migration_agrees_with_the_pass() {
+        for status in ["conflict", "error"] {
+            for case in ["unmounted", "link"] {
+                let c = ConflictFixture::new().await;
+                let pool = &c.f.engine.pool;
+                let mut row = c.row().await;
+                row.local_sha1 = Some(crate::util::hash::sha1_of(b"mine"));
+                row.remote_sha1 = Some(crate::util::hash::sha1_of(b"old"));
+                row.sync_status = status.into();
+                state::upsert(pool, &row).await.unwrap();
+                let outside = tempfile::tempdir().unwrap();
+                if case == "unmounted" {
+                    let folder = state::get_by_path(pool, 0, "d").await.unwrap();
+                    state::delete_entry(pool, folder.unwrap().id).await.unwrap();
+                    c.f.delete_locally("d");
+                } else {
+                    std::fs::write(c.dir.join("other.txt"), b"o").unwrap();
+                    replace_by_link(&c.f, "d/t.txt", outside.path());
+                }
+                sqlx::query("DELETE FROM _sqlx_migrations WHERE version = ?")
+                    .bind(state::CONFLICT_COPIES_MIGRATION)
+                    .execute(pool)
+                    .await
+                    .unwrap();
+                let rows = c.f.rows().await;
+                let plan = async || {
+                    c.f.box_lists(c.listing(None));
+                    let plan = c.f.engine.dry_run().await.remove(0).1;
+                    plan.map_err(|e| e.to_string())
+                };
+                let before = plan().await;
+                if case == "unmounted" {
+                    let error = before.as_ref().unwrap_err();
+                    assert!(error.contains("empty or missing"), "{status}: {error}");
+                } else {
+                    let Ok(super::DryRunPlan::Actions {
+                        actions, replaced, ..
+                    }) = &before
+                    else {
+                        panic!("{status}: {before:?}")
+                    };
+                    let paths: Vec<_> = actions.iter().filter_map(super::action_path).collect();
+                    assert_eq!(paths, ["d/other.txt"], "{status}: {actions:?}");
+                    assert_eq!(replaced, &["d/t.txt"], "{status}");
+                }
+                assert_eq!(c.f.rows().await, rows, "a dry-run writes nothing");
+
+                crate::db::run_migrations(pool).await.unwrap();
+                let after = plan().await;
+                assert_eq!(
+                    format!("{before:?}"),
+                    format!("{after:?}"),
+                    "{status}, {case}"
+                );
+                c.pass(None).await;
+                let suspended = state::is_suspended(pool, 0).await.unwrap();
+                assert_eq!(suspended, case == "unmounted", "{status}");
+            }
         }
     }
 
