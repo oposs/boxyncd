@@ -282,7 +282,10 @@ impl SyncEngine {
                         trashes_outside_rules(root),
                     )
                     .await?;
-                let db_entries = state::get_all_for_root(&self.pool, root_index).await?;
+                let mut db_entries = state::get_all_for_root(&self.pool, root_index).await?;
+                // A dry-run opens the database without migrating it.
+                let stale = state::conflict_copies_to_migrate(&self.pool).await?;
+                db_entries.retain(|e| !stale.contains(&e.id));
                 let plan = self
                     .plan_root(
                         root_index,
@@ -1393,16 +1396,19 @@ impl SyncEngine {
                     "conflict detected — downloading remote as conflict copy"
                 );
 
-                downloader::download_and_record(
-                    &self.client,
-                    &self.pool,
-                    box_id,
-                    &conflict_rel,
-                    root_index,
-                    probe,
-                    None,
-                )
-                .await?;
+                // The copy gets no row: the only Box item it could name is the
+                // one of `relative_path`. It is a new local file, which the next
+                // look sends to Box under its own name.
+                let copy =
+                    downloader::download(&self.client, box_id, &conflict_rel, probe, None).await?;
+                // Without the row below the next pass would write one more copy.
+                if let Err(e) = downloader::set_box_time(&copy, &conflict_rel, probe).await {
+                    tracing::warn!(
+                        path = %conflict_rel,
+                        error = format!("{e:#}"),
+                        "conflict copy keeps the time of the download"
+                    );
+                }
 
                 // Also record the local version as it was listed: an edit made
                 // since then is found as a change of it.
@@ -8084,6 +8090,225 @@ mod guard_tests {
                 super::ResumeReport::RefusedModified(paths) => assert_eq!(paths, ["d/t.txt"]),
                 other => panic!("{case}: {other:?}"),
             }
+        }
+    }
+
+    /// A two-way root in which "d/t.txt" was changed here ("mine") and on Box
+    /// ("from box").
+    struct ConflictFixture {
+        f: MovedFixture,
+        dir: std::path::PathBuf,
+    }
+
+    impl ConflictFixture {
+        async fn new() -> Self {
+            let f = MovedFixture::new(false, "123").await;
+            f.delete_locally("keep.txt");
+            let dir = f.root.path().join("d");
+            std::fs::write(dir.join("t.txt"), b"mine").unwrap();
+            f.place("fd", IN_ROOT);
+            let c = Self { f, dir };
+            c.box_has(b"from box");
+            c
+        }
+
+        /// "d/t.txt" has this content on Box.
+        fn box_has(&self, content: &'static [u8]) {
+            self.f.place("ft", IN_D);
+            let client = &self.f.engine.client;
+            let mut files = client.test_files.lock().unwrap();
+            let file = files.as_mut().unwrap().get_mut("ft").unwrap();
+            file.sha1 = Some(crate::util::hash::sha1_of(content));
+            *client.test_content.lock().unwrap() = Some(Box::new(move |_| content.to_vec()));
+        }
+
+        /// The Box folders, with `copy` as an uploaded conflict copy.
+        fn listing(
+            &self,
+            copy: Option<&str>,
+        ) -> Vec<(&'static str, Vec<crate::box_api::types::BoxItem>)> {
+            let files = self.f.engine.client.test_files.lock().unwrap();
+            let mut t = box_item("file", "t.txt");
+            (t.id, t.sha1) = ("ft".into(), files.as_ref().unwrap()["ft"].sha1.clone());
+            let mut in_d = vec![t];
+            in_d.extend(copy.map(|name| {
+                let mut item = box_item("file", name);
+                item.id = "new".into();
+                item
+            }));
+            vec![("123", vec![box_folder("fd", "d")]), ("fd", in_d)]
+        }
+
+        /// A full pass; the changes it makes on Box.
+        async fn pass(&self, copy: Option<&str>) -> Vec<String> {
+            self.f.full_pass(&self.listing(copy)).await;
+            self.f.writes()
+        }
+
+        async fn planned(&self) -> Vec<super::SyncAction> {
+            self.f.box_lists(self.listing(None));
+            match self.f.engine.dry_run().await.remove(0).1.unwrap() {
+                super::DryRunPlan::Actions { actions, .. } => actions,
+                other => panic!("{other:?}"),
+            }
+        }
+
+        /// The name of the only conflict copy. It has the content from Box, and
+        /// the local file is unchanged.
+        fn copy(&self) -> String {
+            let names = names_in(&self.dir);
+            assert_eq!(names.len(), 2, "{names:?}");
+            assert!(names[0].starts_with("t (Conflicted Copy "), "{names:?}");
+            assert_eq!(names[1], "t.txt");
+            let read = |name: &str| std::fs::read(self.dir.join(name)).unwrap();
+            assert_eq!(read(&names[0]), b"from box");
+            assert_eq!(read(&names[1]), b"mine");
+            names[0].clone()
+        }
+    }
+
+    /// The copy is a new local file: it goes to Box under its own name, once,
+    /// and nothing deletes it.
+    #[tokio::test]
+    async fn conflict_copy_stays_and_is_uploaded() {
+        for (event, trash) in [(false, false), (false, true), (true, false)] {
+            let outside = tempfile::tempdir().unwrap();
+            let mut c = ConflictFixture::new().await;
+            c.f.engine.config.sync[0].remote_trash_path = trash.then(|| outside.path().into());
+            if event {
+                c.f.box_change("ft", "t.txt").await;
+            } else {
+                assert_eq!(c.pass(None).await, Vec::<String>::new());
+            }
+            let copy = c.copy();
+            assert_eq!(c.f.tracked().await, ["d", "d/t.txt"]);
+            let upload = super::SyncAction::Upload {
+                relative_path: format!("d/{copy}"),
+                parent_id: String::new(),
+            };
+            assert_eq!(c.planned().await, [upload]);
+            let sent = if event {
+                c.f.local_change(&format!("d/{copy}")).await;
+                c.f.writes()
+            } else {
+                c.pass(None).await
+            };
+            assert_eq!(sent, [format!("upload {copy} to fd")]);
+            for _ in 0..2 {
+                assert_eq!(c.pass(Some(&copy)).await, Vec::<String>::new());
+                assert_eq!(c.copy(), copy);
+            }
+            assert_eq!(names_in(outside.path()), Vec::<String>::new());
+        }
+    }
+
+    /// A trash event for the Box file is about "d/t.txt", not about the copy.
+    #[tokio::test]
+    async fn conflict_copy_stays_when_the_box_file_is_deleted() {
+        let c = ConflictFixture::new().await;
+        c.pass(None).await;
+        let copy = c.copy();
+        let event = box_trash_event("ft");
+        c.f.engine.sync_remote_change(0, &event).await.unwrap();
+        assert!(c.dir.join(&copy).exists());
+        c.f.full_pass(&[("123", vec![box_folder("fd", "d")]), ("fd", vec![])])
+            .await;
+        assert!(c.dir.join(&copy).exists());
+    }
+
+    #[tokio::test]
+    async fn conflict_copy_outside_the_rules_stays_local() {
+        let mut c = ConflictFixture::new().await;
+        c.f.engine.config.sync[0].exclude = vec!["*Conflicted Copy*".into()];
+        for _ in 0..3 {
+            assert_eq!(c.pass(None).await, Vec::<String>::new());
+            c.copy();
+        }
+        assert_eq!(c.f.tracked().await, ["d", "d/t.txt"]);
+    }
+
+    #[tokio::test]
+    async fn conflict_copy_follows_the_user() {
+        // Deleted before it was uploaded: the Box file stays.
+        let c = ConflictFixture::new().await;
+        c.pass(None).await;
+        let copy = c.copy();
+        std::fs::remove_file(c.dir.join(&copy)).unwrap();
+        c.f.local_change(&format!("d/{copy}")).await;
+        assert_eq!(c.pass(None).await, Vec::<String>::new());
+        assert_eq!(std::fs::read(c.dir.join("t.txt")).unwrap(), b"mine");
+
+        // Changed or deleted after it was uploaded.
+        for (edit, expected) in [(true, "upload version new"), (false, "delete file new")] {
+            let c = ConflictFixture::new().await;
+            c.pass(None).await;
+            let copy = c.copy();
+            c.pass(None).await;
+            if edit {
+                std::fs::write(c.dir.join(&copy), b"edited").unwrap();
+            } else {
+                std::fs::remove_file(c.dir.join(&copy)).unwrap();
+            }
+            assert_eq!(c.pass(Some(&copy)).await, [expected]);
+        }
+    }
+
+    #[tokio::test]
+    async fn conflict_copy_is_sent_after_a_failed_upload() {
+        let c = ConflictFixture::new().await;
+        c.pass(None).await;
+        let copy = c.copy();
+        // Without the list the upload asks for a token, and there is none.
+        let writes = c.f.engine.client.test_writes.lock().unwrap().take();
+        c.f.full_pass(&c.listing(None)).await;
+        assert_eq!(c.copy(), copy);
+        *c.f.engine.client.test_writes.lock().unwrap() = writes;
+        assert_eq!(c.pass(None).await, [format!("upload {copy} to fd")]);
+        assert_eq!(c.copy(), copy);
+    }
+
+    /// Versions up to 0.11 recorded a copy with the ID of the Box file it came
+    /// from. Such a row must not count, neither after the migration nor in a
+    /// dry-run before it.
+    #[tokio::test]
+    async fn conflict_rows_of_older_versions_do_not_count() {
+        for original_tracked in [true, false] {
+            let c = ConflictFixture::new().await;
+            c.pass(None).await;
+            let copy = format!("d/{}", c.copy());
+            let pool = &c.f.engine.pool;
+            let original = state::get_by_path(pool, 0, "d/t.txt").await.unwrap();
+            let mut row = original.unwrap();
+            if !original_tracked {
+                state::delete_entry(pool, row.id).await.unwrap();
+                c.f.delete_locally("d/t.txt");
+            }
+            row.relative_path = copy.clone();
+            row.local_sha1 = Some(crate::util::hash::sha1_of(b"from box"));
+            state::upsert(pool, &row).await.unwrap();
+            state::upsert(pool, &entry("d/z.txt")).await.unwrap();
+
+            // The database as the older version left it.
+            sqlx::query("DELETE FROM _sqlx_migrations WHERE version = ?")
+                .bind(state::CONFLICT_COPIES_MIGRATION)
+                .execute(pool)
+                .await
+                .unwrap();
+            let deletes = |actions: &[super::SyncAction]| {
+                super::local_deletes(actions)
+                    .into_iter()
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(deletes(&c.planned().await), Vec::<String>::new());
+            crate::db::run_migrations(pool).await.unwrap();
+
+            assert!(!c.f.tracked().await.contains(&copy));
+            assert!(c.f.tracked().await.contains(&"d/z.txt".to_string()));
+            assert_eq!(deletes(&c.planned().await), Vec::<String>::new());
+            let name = copy.strip_prefix("d/").unwrap();
+            let sent = c.pass(None).await;
+            assert!(sent.contains(&format!("upload {name} to fd")), "{sent:?}");
+            assert!(c.dir.join(name).exists());
         }
     }
 

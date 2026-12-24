@@ -86,6 +86,28 @@ pub async fn get_below(
     Ok(rows.iter().map(SyncEntry::from_row).collect())
 }
 
+/// The migration that drops the rows of conflict copies.
+pub(crate) const CONFLICT_COPIES_MIGRATION: i64 = 20261224000000;
+
+/// The paths whose rows that migration drops, as an SQL GLOB.
+const CONFLICT_COPY_GLOB: &str = "* (Conflicted Copy [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] \
+                                  [0-9][0-9]-[0-9][0-9]-[0-9][0-9])*";
+
+/// The IDs of the rows that [`CONFLICT_COPIES_MIGRATION`] will drop; none once
+/// it ran.
+pub async fn conflict_copies_to_migrate(pool: &SqlitePool) -> Result<Vec<i64>> {
+    sqlx::query_scalar(
+        "SELECT id FROM sync_entries
+         WHERE entry_type = 'file' AND trashed_at IS NULL AND relative_path GLOB ?
+         AND NOT EXISTS (SELECT 1 FROM _sqlx_migrations WHERE version = ?)",
+    )
+    .bind(CONFLICT_COPY_GLOB)
+    .bind(CONFLICT_COPIES_MIGRATION)
+    .fetch_all(pool)
+    .await
+    .context("Failed to look for rows of conflict copies")
+}
+
 /// How many sync entries a root has (what `get_all_for_root` would return).
 pub async fn count_for_root(pool: &SqlitePool, root_index: i64) -> Result<u64> {
     let n: i64 = sqlx::query_scalar(

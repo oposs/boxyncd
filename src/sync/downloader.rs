@@ -1,9 +1,11 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;
 
 use crate::box_api::BoxClient;
+use crate::box_api::types::BoxFile;
 use crate::util::hash;
 use crate::util::path as sync_path;
 
@@ -29,13 +31,17 @@ pub(super) fn set_file_mtime(path: &Path, rfc3339: &str) -> Result<()> {
     Ok(())
 }
 
+/// A file from Box that was just written.
+pub(super) struct Downloaded {
+    /// The Box file.
+    pub remote: BoxFile,
+    /// The local file as it was written.
+    pub written: LocalEntry,
+    /// Since when the content of the local file is known.
+    known_at: DateTime<Utc>,
+}
+
 /// Download a file from Box and record the synced state in the DB.
-///
-/// Fetches the whole content first, as that can take long, and only then asks
-/// `probe` and writes: to a `.boxyncd.tmp` file, then a rename for atomicity.
-/// Fails when a folder above the file is a symbolic link.
-/// Fails when the local file is no longer the one that was `listed`, or was not
-/// listed and is there now. The next full pass then sees both changes.
 ///
 /// The DB entry holds the downloaded content: an edit that follows at once is a
 /// change of it.
@@ -48,6 +54,68 @@ pub async fn download_and_record(
     probe: &RootProbe<'_>,
     listed: Option<&LocalEntry>,
 ) -> Result<()> {
+    let file = download(client, box_id, relative_path, probe, listed).await?;
+    let (local_mtime, known_at) = set_box_time(&file, relative_path, probe)
+        .await?
+        .unwrap_or_else(|| (file.written.modified_at.clone(), file.known_at.to_rfc3339()));
+    let Downloaded {
+        remote, written, ..
+    } = file;
+
+    let entry = SyncEntry {
+        id: 0, // ignored by upsert
+        sync_root_index: root_index,
+        box_id: Some(remote.id),
+        box_parent_id: remote.parent.as_ref().map(|p| p.id.clone()),
+        entry_type: "file".into(),
+        relative_path: relative_path.to_string(),
+        local_sha1: written.sha1,
+        remote_sha1: remote.sha1,
+        remote_etag: remote.etag,
+        remote_version_id: remote.file_version.as_ref().map(|v| v.id.clone()),
+        remote_modified_at: remote.content_modified_at.or(remote.modified_at),
+        local_modified_at: Some(local_mtime),
+        local_size: Some(written.size as i64),
+        sync_status: "synced".into(),
+        last_sync_at: Some(known_at),
+        last_error: None,
+        retry_count: 0,
+        trashed_at: None,
+        trash_path: None,
+    };
+
+    state::upsert(pool, &entry).await?;
+    Ok(())
+}
+
+/// Give a downloaded file the modification time it has on Box. Returns what
+/// [`observed::set_time_if_unchanged`] does, and `None` without a time.
+pub(super) async fn set_box_time(
+    file: &Downloaded,
+    relative_path: &str,
+    probe: &RootProbe<'_>,
+) -> Result<Option<(String, String)>> {
+    let Some(time) = &file.remote.content_modified_at else {
+        return Ok(None);
+    };
+    let dest = sync_path::local_path(probe.base_path, relative_path, probe.charset);
+    observed::set_time_if_unchanged(&dest, &file.written, time).await
+}
+
+/// Download a file from Box without recording it.
+///
+/// Fetches the whole content first, as that can take long, and only then asks
+/// `probe` and writes: to a `.boxyncd.tmp` file, then a rename for atomicity.
+/// Fails when a folder above the file is a symbolic link.
+/// Fails when the local file is no longer the one that was `listed`, or was not
+/// listed and is there now. The next full pass then sees both changes.
+pub(super) async fn download(
+    client: &BoxClient,
+    box_id: &str,
+    relative_path: &str,
+    probe: &RootProbe<'_>,
+    listed: Option<&LocalEntry>,
+) -> Result<Downloaded> {
     let dest = sync_path::local_path(probe.base_path, relative_path, probe.charset);
 
     // Checked here too, so that a file that cannot be written is not fetched.
@@ -71,7 +139,7 @@ pub async fn download_and_record(
     }
 
     let local_sha1 = hash::sha1_of(&content);
-    let known_at = observed::known_since(chrono::Utc::now());
+    let known_at = observed::known_since(Utc::now());
     let tmp_path = dest.with_extension("boxyncd.tmp");
     tokio::fs::write(&tmp_path, content)
         .await
@@ -106,8 +174,7 @@ pub async fn download_and_record(
         .map(|m| observed::ctime(&m));
     probe.written().await;
 
-    // Get the remote file metadata for DB recording
-    let remote_file = client
+    let remote = client
         .get_file(box_id)
         .await
         .with_context(|| format!("Failed to get metadata for {box_id}"))?;
@@ -115,7 +182,7 @@ pub async fn download_and_record(
     let written = LocalEntry {
         relative_path: relative_path.to_string(),
         is_dir: false,
-        sha1: Some(local_sha1.clone()),
+        sha1: Some(local_sha1),
         size: tmp_meta.len(),
         modified_at: observed::mtime(&tmp_meta).to_rfc3339(),
         seen: dest_ctime.map(|ctime| Seen {
@@ -124,37 +191,10 @@ pub async fn download_and_record(
             read: false,
         }),
     };
-    // Set local mtime to match Box's content_modified_at
-    let set = match &remote_file.content_modified_at {
-        Some(time) => observed::set_time_if_unchanged(&dest, &written, time).await?,
-        None => None,
-    };
-    let (local_mtime, known_at) =
-        set.unwrap_or_else(|| (written.modified_at.clone(), known_at.to_rfc3339()));
-
-    let entry = SyncEntry {
-        id: 0, // ignored by upsert
-        sync_root_index: root_index,
-        box_id: Some(remote_file.id),
-        box_parent_id: remote_file.parent.as_ref().map(|p| p.id.clone()),
-        entry_type: "file".into(),
-        relative_path: relative_path.to_string(),
-        local_sha1: Some(local_sha1),
-        remote_sha1: remote_file.sha1,
-        remote_etag: remote_file.etag,
-        remote_version_id: remote_file.file_version.as_ref().map(|v| v.id.clone()),
-        remote_modified_at: remote_file.content_modified_at.or(remote_file.modified_at),
-        local_modified_at: Some(local_mtime),
-        local_size: Some(written.size as i64),
-        sync_status: "synced".into(),
-        last_sync_at: Some(known_at),
-        last_error: None,
-        retry_count: 0,
-        trashed_at: None,
-        trash_path: None,
-    };
-
-    state::upsert(pool, &entry).await?;
     tracing::info!(path = relative_path, "downloaded");
-    Ok(())
+    Ok(Downloaded {
+        remote,
+        written,
+        known_at,
+    })
 }
