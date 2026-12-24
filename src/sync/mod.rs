@@ -1183,19 +1183,8 @@ impl SyncEngine {
                 tracing::info!(path = %relative_path, box_id = %box_id, "deleting on Box");
                 self.client.delete_file(box_id, etag.as_deref()).await?;
 
-                // Find and remove from DB by box_id
-                // We need to search by box_id; use a query
-                let row = sqlx::query(
-                    "SELECT id FROM sync_entries WHERE box_id = ? AND sync_root_index = ?",
-                )
-                .bind(box_id)
-                .bind(root_index)
-                .fetch_optional(&self.pool)
-                .await?;
-                if let Some(row) = row {
-                    use sqlx::Row;
-                    let entry_id: i64 = row.get("id");
-                    state::delete_entry(&self.pool, entry_id).await?;
+                if let Some(row) = state::get_by_box_id(&self.pool, root_index, box_id).await? {
+                    state::delete_entry(&self.pool, row.id).await?;
                 }
                 outcome.modified_remote = true;
             }
@@ -2586,9 +2575,7 @@ impl SyncEngine {
     /// Remove the DB entries of `relative_path` and of everything below it.
     /// Entries of files in the local trash stay: they time its cleanup.
     async fn forget_at_and_below(&self, root_index: i64, relative_path: &str) -> Result<()> {
-        let at = state::get_by_path(&self.pool, root_index, relative_path)
-            .await?
-            .filter(|e| e.trashed_at.is_none());
+        let at = state::get_by_path(&self.pool, root_index, relative_path).await?;
         let below = state::get_below(&self.pool, root_index, relative_path).await?;
         let ids: Vec<i64> = at.iter().chain(&below).map(|e| e.id).collect();
         state::delete_entries_by_id(&self.pool, &ids).await?;
@@ -3520,7 +3507,6 @@ async fn count_expecting_content(
     let mut count = state::count_for_root(pool, root_index).await?;
     for folder in filter_folders {
         if let Some(row) = state::get_by_path(pool, root_index, folder).await?
-            && row.trashed_at.is_none()
             && !row_expects_content(&row, filter_folders)
         {
             count = count.saturating_sub(1);
@@ -6096,6 +6082,132 @@ mod guard_tests {
         }
     }
 
+    /// The rows of the files in the local trash.
+    async fn in_local_trash(f: &MovedFixture) -> Vec<super::SyncEntry> {
+        let later = "9999-01-01T00:00:00Z";
+        state::get_expired_trash(&f.engine.pool, 0, later)
+            .await
+            .unwrap()
+    }
+
+    /// "d/t.txt", or "d" with it, was deleted on Box, and a pass moved the
+    /// local file to the trash.
+    async fn trashed_on_box(whole_folder: bool) -> (MovedFixture, tempfile::TempDir) {
+        let mut f = MovedFixture::new(false, "123").await;
+        f.delete_locally("keep.txt");
+        std::fs::write(f.root.path().join("other.txt"), b"o").unwrap();
+        let trash = tempfile::tempdir().unwrap();
+        f.engine.config.sync[0].remote_trash_path = Some(trash.path().to_path_buf());
+        if whole_folder {
+            f.full_pass(&[("123", vec![])]).await;
+        } else {
+            f.full_pass(&[("123", vec![box_folder("fd", "d")]), ("fd", vec![])])
+                .await;
+        }
+        f.writes();
+        assert!(!f.root.path().join("d/t.txt").exists());
+        assert_eq!(in_local_trash(&f).await.len(), 1);
+        *f.engine.client.test_content.lock().unwrap() = Some(Box::new(|_| b"from box".to_vec()));
+        (f, trash)
+    }
+
+    /// A file restored from the Box trash comes back by its own event, as it
+    /// does in a full pass. The row of the copy in the local trash says
+    /// nothing about a local delete.
+    #[tokio::test]
+    async fn event_of_a_file_restored_on_box_downloads_it() {
+        let (f, trash) = trashed_on_box(false).await;
+        f.place("ft", Some(&["0", "123", "fd"]));
+        f.box_change("ft", "t.txt").await;
+        assert_eq!(f.writes(), Vec::<String>::new());
+        let file = f.root.path().join("d/t.txt");
+        assert_eq!(std::fs::read(&file).unwrap(), b"from box");
+        assert_eq!(f.tracked().await, ["d", "d/t.txt", "other.txt"]);
+
+        // The cleanup of the local trash leaves the live file and its row.
+        super::trash::cleanup_trash(&f.engine.pool, 0, trash.path(), 0)
+            .await
+            .unwrap();
+        assert!(file.is_file());
+        assert_eq!(f.tracked().await, ["d", "d/t.txt", "other.txt"]);
+    }
+
+    /// The file is restored into another folder: its Box ID then has a row in
+    /// the trash and a live one, and a delete drops the live one.
+    #[tokio::test]
+    async fn file_restored_at_another_place_has_its_own_row() {
+        let (f, _trash) = trashed_on_box(false).await;
+        f.place_as("ft", "t.txt", IN_ROOT);
+        let mut ev = box_trash_event("ft");
+        ev.event_type = "ITEM_UNDELETE_VIA_TRASH".into();
+        ev.name = Some("t.txt".into());
+        f.engine.sync_remote_change(0, &ev).await.unwrap();
+        assert_eq!(f.tracked().await, ["d", "other.txt", "t.txt"]);
+        assert_eq!(in_local_trash(&f).await.len(), 1);
+
+        f.delete_locally("t.txt");
+        f.local_change("t.txt").await;
+        assert_eq!(f.writes(), ["delete file ft"]);
+        assert_eq!(f.tracked().await, ["d", "other.txt"]);
+        assert_eq!(in_local_trash(&f).await.len(), 1);
+    }
+
+    /// The late event of the delete itself changes nothing: the row in the
+    /// trash still times the cleanup of the copy there.
+    #[tokio::test]
+    async fn late_trash_event_keeps_the_row_in_the_local_trash() {
+        let (f, _trash) = trashed_on_box(false).await;
+        let mut ev = box_trash_event("ft");
+        (ev.name, ev.parent_id) = (Some("t.txt".into()), Some("fd".into()));
+        f.engine.sync_remote_change(0, &ev).await.unwrap();
+        f.local_change("d/t.txt").await;
+        assert_eq!(f.writes(), Vec::<String>::new());
+        assert_eq!(in_local_trash(&f).await.len(), 1);
+    }
+
+    /// The user puts the file back from the local trash: it is a new file.
+    #[tokio::test]
+    async fn file_put_back_from_the_local_trash_is_uploaded() {
+        let (f, _trash) = trashed_on_box(false).await;
+        f.place("fd", IN_ROOT);
+        f.place("ft", IN_D);
+        {
+            let mut files = f.engine.client.test_files.lock().unwrap();
+            let file = files.as_mut().unwrap().get_mut("ft").unwrap();
+            file.item_status = Some("trashed".into());
+        }
+        f.box_lists(vec![("fd", vec![])]);
+        std::fs::write(f.root.path().join("d/t.txt"), b"t").unwrap();
+        f.local_change("d/t.txt").await;
+        assert_eq!(f.writes(), ["upload t.txt to fd"]);
+        assert!(f.root.path().join("d/t.txt").is_file());
+        assert_eq!(f.tracked().await, ["d", "d/t.txt", "other.txt"]);
+    }
+
+    /// A whole folder is restored: an event of a file in it waits for the full
+    /// pass, which brings both back.
+    #[tokio::test]
+    async fn folder_restored_on_box_comes_back_with_its_content() {
+        let (f, _trash) = trashed_on_box(true).await;
+        assert_eq!(f.tracked().await, ["other.txt"]);
+        f.place("fd", IN_ROOT);
+        f.place("ft", Some(&["0", "123", "fd"]));
+        f.box_change("ft", "t.txt").await;
+        assert_eq!(f.writes(), Vec::<String>::new());
+
+        let mut t = box_item("file", "t.txt");
+        (t.id, t.sha1) = ("ft".into(), Some("x".into()));
+        let mut other = box_item("file", "other.txt");
+        other.id = "new-other.txt".into();
+        other.sha1 = Some("sent".into());
+        f.full_pass(&[("123", vec![box_folder("fd", "d"), other]), ("fd", vec![t])])
+            .await;
+        let content = std::fs::read(f.root.path().join("d/t.txt")).unwrap();
+        assert_eq!(content, b"from box");
+        assert!(!f.writes().iter().any(|w| w.starts_with("delete")));
+        assert_eq!(f.tracked().await, ["d", "d/t.txt", "other.txt"]);
+    }
+
     /// The share goes away before the local delete of what was deleted on
     /// Box: a file that cannot be found is not "already gone".
     #[tokio::test]
@@ -7911,13 +8023,13 @@ mod guard_tests {
 
         assert!(!base.join("d/t.txt").exists());
         assert!(base.join("d/x.tmp").exists(), "untracked file must stay");
-        let t = state::get_by_path(&pool, 0, "d/t.txt")
+        let trashed = state::get_expired_trash(&pool, 0, "9999-01-01T00:00:00Z")
             .await
-            .unwrap()
             .unwrap();
-        let moved = t.trash_path.expect("t.txt is marked trashed");
-        assert!(Path::new(&moved).exists());
-        assert!(!Path::new(&moved).parent().unwrap().join("x.tmp").exists());
+        assert_eq!(trashed[0].relative_path, "d/t.txt");
+        let moved = trashed[0].trash_path.as_ref().unwrap();
+        assert!(Path::new(moved).exists());
+        assert!(!Path::new(moved).parent().unwrap().join("x.tmp").exists());
     }
 
     #[tokio::test]

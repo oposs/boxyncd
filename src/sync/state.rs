@@ -108,13 +108,18 @@ pub async fn has_rows(pool: &SqlitePool, root_index: i64) -> Result<bool> {
 }
 
 /// Look up a sync entry by (root_index, relative_path).
+///
+/// Like every lookup here but `has_rows` and `get_expired_trash`, it leaves
+/// out the rows of files in the local trash. Such a row only times the cleanup
+/// of the copy there: it says nothing about its path or its Box item, which
+/// may both be in use again. `upsert` takes it over for a new item at the path.
 pub async fn get_by_path(
     pool: &SqlitePool,
     root_index: i64,
     relative_path: &str,
 ) -> Result<Option<SyncEntry>> {
     let row =
-        sqlx::query("SELECT * FROM sync_entries WHERE sync_root_index = ? AND relative_path = ?")
+        sqlx::query("SELECT * FROM sync_entries WHERE sync_root_index = ? AND relative_path = ? AND trashed_at IS NULL")
             .bind(root_index)
             .bind(relative_path)
             .fetch_optional(pool)
@@ -202,11 +207,12 @@ pub async fn set_error(pool: &SqlitePool, entry_id: i64, error: &str) -> Result<
 
 /// Look up a sync entry by its Box ID (any root).
 pub async fn get_by_box_id_any_root(pool: &SqlitePool, box_id: &str) -> Result<Option<SyncEntry>> {
-    let row = sqlx::query("SELECT * FROM sync_entries WHERE box_id = ? LIMIT 1")
-        .bind(box_id)
-        .fetch_optional(pool)
-        .await
-        .context("Failed to fetch sync entry by box_id")?;
+    let row =
+        sqlx::query("SELECT * FROM sync_entries WHERE box_id = ? AND trashed_at IS NULL LIMIT 1")
+            .bind(box_id)
+            .fetch_optional(pool)
+            .await
+            .context("Failed to fetch sync entry by box_id")?;
 
     Ok(row.as_ref().map(SyncEntry::from_row))
 }
@@ -227,7 +233,7 @@ pub async fn get_by_box_id(
     root_index: i64,
     box_id: &str,
 ) -> Result<Option<SyncEntry>> {
-    let row = sqlx::query("SELECT * FROM sync_entries WHERE sync_root_index = ? AND box_id = ?")
+    let row = sqlx::query("SELECT * FROM sync_entries WHERE sync_root_index = ? AND box_id = ? AND trashed_at IS NULL")
         .bind(root_index)
         .bind(box_id)
         .fetch_optional(pool)
@@ -239,11 +245,12 @@ pub async fn get_by_box_id(
 
 /// Find which sync root owns an item by its Box ID.
 pub async fn find_root_by_box_id(pool: &SqlitePool, box_id: &str) -> Result<Option<i64>> {
-    let row: Option<(i64,)> =
-        sqlx::query_as("SELECT sync_root_index FROM sync_entries WHERE box_id = ? LIMIT 1")
-            .bind(box_id)
-            .fetch_optional(pool)
-            .await?;
+    let row: Option<(i64,)> = sqlx::query_as(
+        "SELECT sync_root_index FROM sync_entries WHERE box_id = ? AND trashed_at IS NULL LIMIT 1",
+    )
+    .bind(box_id)
+    .fetch_optional(pool)
+    .await?;
     Ok(row.map(|r| r.0))
 }
 

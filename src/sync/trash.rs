@@ -229,8 +229,7 @@ mod tests {
 
             assert!(!link.is_symlink(), "link to {target:?} stayed");
             assert!(outside.path().join("f").is_file());
-            let row = state::get_by_path(&pool, 0, "a.txt").await.unwrap();
-            assert!(row.is_none());
+            assert!(!state::has_rows(&pool, 0).await.unwrap());
         }
     }
 }
